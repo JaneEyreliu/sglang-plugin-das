@@ -114,3 +114,5 @@ GLM5.2 INT4 的单实例配方、适配过程与历史结果边界见 [GLM5.2 IN
 ## HY4-Flash HCU
 
 [HY4-Flash HCU adaptation](hy4-flash-hcu.md) records the community-main source, official 0.5.22 integration, TP8 W4A8 launch and validation boundaries. Use the existing hcu-plugin-dev Skill for changes to this port.
+
+GLM5.2 Channel FP8 的固定版本、TP8/EP8/CP8 配方及验证范围见 [FP8 适配记录](glm52-fp8-adaptation.md)。
