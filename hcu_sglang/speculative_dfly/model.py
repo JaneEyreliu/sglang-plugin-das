@@ -254,14 +254,14 @@ class HYV4FlashDFly(nn.Module):
             out_counts=self.draft_counts,
         )
         backend = get_attn_backend()
-        if backend.dsa_kv_cache_store_fp8:
-            raise NotImplementedError("DFLY draft attention requires the BF16 target KV pool")
         metadata = backend.forward_metadata
         backend.forward_metadata = dataclasses.replace(
             metadata, dsa_cache_seqlens_int32=self.draft_counts[:num_rows]
         )
         fused_topk = backend.use_fused_topk
         decode_impl = backend.dsa_decode_impl
+        fp8_draft = getattr(backend, "dfly_fp8_draft", False)
+        backend.dfly_fp8_draft = backend.dsa_kv_cache_store_fp8
         backend.use_fused_topk = True
         backend.dsa_decode_impl = "flashmla_sparse"
         try:
@@ -276,6 +276,7 @@ class HYV4FlashDFly(nn.Module):
             backend.forward_metadata = metadata
             backend.use_fused_topk = fused_topk
             backend.dsa_decode_impl = decode_impl
+            backend.dfly_fp8_draft = fp8_draft
         block_ids[:, 1:] = drafts
         self.candidates_out[:num_rows].copy_(input_ids)
 

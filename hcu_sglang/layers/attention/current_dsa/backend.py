@@ -2996,6 +2996,16 @@ class DeepseekSparseAttnBackend(
         indices_are_sorted: bool = False,
         preserve_indices_order: bool = False,
     ) -> torch.Tensor:
+        if getattr(self, "dfly_fp8_draft", False) and kv_cache.dtype in (
+            torch.uint8, torch.float8_e4m3fn
+        ):
+            from hcu_sglang.speculative_dfly.kv_cache import gather_draft_kv
+            packed_dim = kv_cache.shape[-1]
+            kv_cache, page_table_1 = gather_draft_kv(kv_cache, page_table_1, q_all.shape[-1])
+            if q_all.shape[0] and not getattr(self, "_dfly_fp8_read_logged", False):
+                logger.info("DFLY FP8 KV read active: packed_dim=%d, head_dim=%d, selected_rows=%d",
+                            packed_dim, q_all.shape[-1], kv_cache.shape[0])
+                self._dfly_fp8_read_logged = True
         flash_mla_sparse_fwd = get_flashmla_op("flash_mla_sparse_fwd", is_hcu=_is_hcu)
 
         # FlashMLA sparse kernel requires num_heads to be a multiple of 64 (Hopper) or 128 (Blackwell)

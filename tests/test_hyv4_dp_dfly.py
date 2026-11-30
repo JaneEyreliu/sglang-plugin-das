@@ -22,6 +22,34 @@ def extract(file, cls_name, name, scope):
 
 
 class DFlyDPTests(unittest.TestCase):
+    def test_draft_fp8_scope_restores_backend_after_failure(self):
+        import dataclasses
+        @dataclasses.dataclass
+        class Metadata:
+            dsa_cache_seqlens_int32: object
+        original = Metadata(torch.tensor([100], dtype=torch.int32))
+        for fp8 in (False, True):
+            backend = SimpleNamespace(dsa_kv_cache_store_fp8=fp8, forward_metadata=original,
+                                      use_fused_topk=False, dsa_decode_impl="flashmla_kv", dfly_fp8_draft=False)
+            def propose(**kwargs):
+                self.assertEqual(backend.dfly_fp8_draft, fp8)
+                self.assertTrue(backend.use_fused_topk)
+                self.assertEqual(backend.dsa_decode_impl, "flashmla_sparse")
+                raise RuntimeError("draft failure")
+            obj = SimpleNamespace(dfly_config=SimpleNamespace(block_size=7),
+                                  state=SimpleNamespace(topk=None, hidden=torch.ones(1, 4)),
+                                  draft_rows=None, draft_counts=torch.ones(7, dtype=torch.int32), propose=propose)
+            batch = SimpleNamespace(req_pool_indices=torch.tensor([0]), out_cache_loc=torch.arange(7))
+            scope = dict(torch=torch, dataclasses=dataclasses, build_draft_topk=lambda **kwargs: None,
+                         get_attn_backend=lambda: backend)
+            call = extract("hcu_sglang/speculative_dfly/model.py", "HYV4FlashDFly", "draft_into_verify", scope)
+            with self.assertRaisesRegex(RuntimeError, "draft failure"):
+                call(obj, torch.zeros(7, dtype=torch.int64), torch.arange(7), batch)
+            self.assertIs(backend.forward_metadata, original)
+            self.assertFalse(backend.use_fused_topk)
+            self.assertFalse(backend.dfly_fp8_draft)
+            self.assertEqual(backend.dsa_decode_impl, "flashmla_kv")
+
     def test_logical_capture_refreshes_decode_rows_during_mixed_prefill(self):
         import sys
         import types

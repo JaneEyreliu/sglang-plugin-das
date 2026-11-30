@@ -21,6 +21,6 @@ if [[ "$DEEPEP_MODE" == low_latency ]]; then
   chunk=1024
 fi
 exec bash "$WORKSPACE/sglang-plugin-das/examples/hyv4/launch_dp8_ep8_hcu.sh" "$model" \
-  --dtype bfloat16 --kv-cache-dtype bfloat16 \
+  --dtype bfloat16 --kv-cache-dtype fp8_e4m3 \
   --speculative-algorithm DFLY --speculative-num-draft-tokens "$width" \
   --chunked-prefill-size "$chunk" --mem-fraction-static "$memory" "$@"
