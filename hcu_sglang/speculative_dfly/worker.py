@@ -1,5 +1,6 @@
 from typing import Optional
 
+from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
 from hcu_sglang.speculative_dfly.utils import commit_accept
 
 import torch
@@ -181,6 +182,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         the target hidden and indexer top-k into the draft state, then let the
         next round use the regular DFLY loop.
         """
+        batch.can_run_decode_cuda_graph = False
         if batch.input_ids is None:
             # The PREBUILT transition relays the prefill bonus token; resolve it
             # here if the overlap relay did not already materialize it.
@@ -235,7 +237,8 @@ class DFlyWorkerV2(BaseSpecWorker):
                 capture_hidden_mode=CaptureHiddenMode.FULL,
             )
             forward_batch, _ = verify_input.prepare_for_verify(batch, self._target_worker)
-            forward_batch.can_run_decode_cuda_graph = False
+            if not experimental_dfly_graph_enabled():
+                forward_batch.can_run_decode_cuda_graph = False
             self._target_worker.forward_batch_generation(
                 batch=None,
                 forward_batch=forward_batch,
@@ -335,10 +338,12 @@ class DFlyWorkerV2(BaseSpecWorker):
         elif draft_input.nxt_kv_lens_cpu is not None:
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch, self.target_worker
-        )
-        batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
+        try:
+            verify_forward_batch, _ = verify_input.prepare_for_verify(
+                batch, self.target_worker
+            )
+        finally:
+            batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
 
     def _accept(self, batch, draft_input, candidates, next_token_logits):

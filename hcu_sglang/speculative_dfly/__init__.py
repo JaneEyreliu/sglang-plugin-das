@@ -27,6 +27,13 @@ class DFlyAlgorithm(CustomSpecAlgo):
         from sglang.srt.utils.hf_transformers_utils import get_config
 
         cfg = resolving_view(server_args)
+        from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
+        if experimental_dfly_graph_enabled() and not cfg.disable_cuda_graph:
+            from sglang.srt.environ import envs
+            if cfg.attn_dp_size != 8:
+                raise ValueError("Experimental DFLY graph requires HY4 formal attention DP8")
+            if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+                raise ValueError("DFLY graph requires SGLANG_SCHEDULER_SKIP_ALL_GATHER=0")
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
             raise ValueError("DFLY requires PP=CP=DCP=1")
         hf = None
@@ -45,8 +52,12 @@ class DFlyAlgorithm(CustomSpecAlgo):
                 "bfloat16",
             ):
                 raise ValueError("DFLY PD decode requires BF16 target KV and dtype")
-            if not (cfg.disable_cuda_graph and cfg.disable_prefill_cuda_graph):
-                raise ValueError("DFLY PD decode requires eager execution")
+            from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
+            if not (
+                (cfg.disable_cuda_graph or experimental_dfly_graph_enabled())
+                and cfg.disable_prefill_cuda_graph
+            ):
+                raise ValueError("DFLY PD decode requires prefill graph disabled and eager execution or HCU_HY4_DFLY_GRAPH=1")
         if cfg.speculative_draft_model_path not in (None, cfg.model_path):
             raise ValueError("DFLY requires the draft bundled with the target checkpoint")
         if cfg.speculative_draft_attention_backend is not None:
@@ -82,6 +93,22 @@ def resolve_aux_hidden_state(original, **kwargs):
     return original(**kwargs)
 
 
+def local_decode_graph_vote(original, *, local_batch, disable_cuda_graph):
+    from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
+    if experimental_dfly_graph_enabled():
+        from sglang.srt.runtime_context import get_disagg, get_spec
+        if (
+            get_spec().speculative_algorithm == "DFLY"
+            and get_disagg().disaggregation_mode == "decode"
+            and local_batch is not None
+            and not local_batch.forward_mode.is_idle()
+        ):
+            from sglang.srt.speculative.dflash_info import DFlashDraftInputV2
+            if not isinstance(local_batch.spec_info, DFlashDraftInputV2):
+                return False
+    return original(local_batch=local_batch, disable_cuda_graph=disable_cuda_graph)
+
+
 def register_hooks():
     global _registered
     if _registered:
@@ -94,5 +121,6 @@ def register_hooks():
         return DFlyWorkerV2
 
     HookRegistry.register("sglang.srt.speculative.dflash_utils.validate_dflash_request", validate_request, HookType.AROUND)
+    HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn._local_decode_cuda_graph_vote", local_decode_graph_vote, HookType.AROUND)
     HookRegistry.register("sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state.resolve_spec_aux_hidden_state_config", resolve_aux_hidden_state, HookType.AROUND)
     _registered = True

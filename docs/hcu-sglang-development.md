@@ -5380,3 +5380,42 @@ AMDGPU_TARGETS=gfx938 MAX_JOBS=8 python3 setup_hip.py build_ext --inplace
 ```
 
 S4运行目录采用三仓源码、scripts与log并列布局。评测脚本的数据和请求模型路径已匹配该节点；完整200题响应和失败尝试保留在任务证据目录。GPU资源争用导致的OOM与未定因的Flash kernel-image错误分别记录，不混作模型精度结论。
+
+## HY4 DFLY decode Graph 适配实验（2026-11-30）
+
+用途：为正式 HY4 TP8/DP8/EP8 准备 DFLY decode Graph 候选。状态为源码适配和 CPU 合同检查，尚未实机验收。
+基线 plugin 94d0c51e762404de59775700005a83dac92eea5c，adapter 4451637dd2be5b0688baa2ff26d608eb5d7b1543，official baa9befa381511cd4d56f83980951e5a45fffc6d。
+参考 HYGON-AI proj/deepseek4.1 的 6af3b9b7a33bbefcbcd62c0df5ad6e4964f8a486：DSpark 分别管理 draft 和 target Graph；HY4 DFLY 的 draft 已嵌入 target forward，因此本候选复用 target-verify runner，accept 和状态提交留在 Graph 外。该结构判断不能替代 capture/replay 验证。
+
+执行范围：HCU_HY4_DFLY_GRAPH=1 显式启用候选；保持 BF16 target KV、DP lm_head、纯文本、prefill Graph 关闭；Flash 不放开。实验 Graph 要求 attention DP8 和 SGLANG_SCHEDULER_SKIP_ALL_GATHER=0，禁止跳过跨 DP 的调度投票。
+PD 首次 decode 尚无 draft state，局部投票返回 False，经原生 min-reduction 让各 DP rank 同轮 eager；worker 也显式关闭该步 Graph。状态就绪后沿用原生 Graph 判断。空闲 rank 保留全局判断，不能单独强制进入 Graph，也不能在其他 rank replay 时无条件 eager。
+verify 准备时临时修改 CPU 长度，现用 try/finally 保证规划异常时也恢复原对象和总长度。新 hook 已加入 source-alignment 合同。
+本次运行时代码仅涉及 hyv4_dp.py、speculative_dfly/__init__.py 和 worker.py；未改官方 runner、算子、权重或 adapter。
+
+检查：新增 CPU 测试覆盖默认拒绝、正式版 opt-in、Flash/prefill 拒绝、DP8/调度同步约束、PD seed/ready/idle/空 batch 投票、首次 decode eager、idle 全局决定及 verify 成功/异常恢复。旧 DP-DFLY CPU 回归同步更新依赖注入。AST 和 hook 源码目标解析通过。
+完整旧 DFLY 测试在隐藏 GPU 的条件下有 HIP 设备信息读取失败，不能记为全回归通过。测试抽取实际函数并注入依赖，不证明真实跨进程 collective 或 Graph 正确。
+
+环境：S7/S4 镜像 digest 与核心包版本相同；S7 权重索引 245 份，缺失 192 份，加载失败，未到 Graph capture。S3 权重完整但已有其他任务占用。按用户要求本阶段不再启动 GPU 服务。原 adapter 源目录没有 native_ops.so；任务启动器使用既有构建副本，其 Python 源码已逐文件对齐，未绕过 native-op 校验。
+候选、日志、S3 启动器和补丁位于独立任务目录。脚本用于短上下文真 prefill 的首次 Graph 验证，不是 fake-prefill 或 128K 性能配方。后续依次验证 capture/replay、相对 eager 固定请求输出、bs1/2、idle/padding/请求复用，再验证 PD 和长上下文。Graph 成功命中前不声称支持同时开启或有性能收益。此为当时实验状态；后续验证与提交状态见以下记录。
+
+### S4 Graph 实机与稳态 Prof（2026-11-30）
+
+首次实机配置解析发现 enable_dp_attention 在 speculative hook 后才自动设置，改为检查已解析 attn_dp_size=8；8项 CPU 检查重新通过。S4 正式权重加载、8 rank target-verify Graph bs1/2 捕获完成；1/8/16/3/1 请求调用全部完成。按用户要求转入 Prof，未进行 eager 输出对齐。
+
+全局并发16、短输入、每请求2048输出、ignore_eos=true；各 DP 连续三条 running-req=2 且 cuda graph=True 后调用 start_profile，CPU+GPU、8 steps。8份完整 gzip/JSON trace 均有 VERIFY bs=2 和8次 hipGraphLaunch，各含2551至2553个 kernel 事件；没有 bs=0 的 step 标注。DFLY block7 因此 query rows 为14，不能把14解释为请求 batch。标注嵌套出现16个 VERIFY spans，不把它记作16次 replay。证据目录为独立任务 profiles/s4_dfly_graph_bs2_20261130_steady1。
+
+16个请求均返回2048 completion tokens。测试服务已停止，18000关闭，各卡显存恢复2MiB。仅证明本配方 capture/replay、bs2稳态和请求完成，不宣称PD、128K、完整精度、eager数值对齐或性能收益。
+
+### S4 accumulated Graph Prof 可见性修正（2026-11-30）
+
+用户发现 kernel 间空白过大。已核启动器为 HIP_GRAPH_ACCUMULATE_DISPATCH=1、HIP_GRAPH_USE_CMD_CACHE=0；当前 libgalaxyhip 支持这两个参数及 ACCUMULATE_DISPATCH_PROFILE_LEVEL。未修改运行时二进制或全局环境。
+
+单卡128个 add kernel、5次 replay 的对照：accumulate=1 默认仅记录25/640个 kernel，cmd cache切换0/1均未恢复；accumulate=0可记录640/640，但有额外 profiler 开销。保留accumulate=1、cache=0，设置 ACCUMULATE_DISPATCH_PROFILE_LEVEL=0 时记录640/640；level1/2/3分别记录25/46/66。此结论限当前DTK库。
+
+S4整模型同短输入/2048输出/并发16/DP8/block7配方完成两次独立启动和稳态8steps采集；全rank bs2且8次hipGraphLaunch。DP0 kernel记录2539到39030，所有GPU活动区间并集对应的时间线空白93.673%到3.142%；旧空白中大量其实是漏记的kernel，不能声称GPU空闲率降低90个百分点或获得相应提速。完整trace的Graph内同stream相邻kernel gap P99约5.441us，旧稀疏trace为2788.160us。其余rank同样39030个kernel，时间线空白约2.7%到4.5%。
+
+profile-off单次测量492.487与510.216 token/s，只能记本轮观测，不能判定稳定加速。长生成逐token完全相同5/16、前64token相同16/16，未作精度验收，不将采集修正解释为输出一致性通过。两轮16请求均完成2048 token。独立任务提供launch_graph_s4_profile.sh，启动前设置profile level0后委托原启动器，正常Graph设置保留。原仓库不改；证据、脚本、微测、两组trace及比较存任务gap_diagnosis。测试服务已停止、端口关闭、显存回收至每卡2MiB。
+
+### 本地提交检查（2026-11-30）
+
+Graph 候选整理至本地分支 codex/hy4-dfly-graph-record-20261130，未推送。此次重新执行 8 项 Graph CPU 测试全部通过；DP-DFLY 5 项测试为 4 通过、1 跳过。离线导览重建与 --check、ci/l0_gate.py 通过。此前 S4 Graph 实机记录为历史证据，本次仅整理提交，没有重启服务或重做 GPU 验证；没有验证完整输出质量。导览本次只重建文档快照，未重新做浏览器视觉验收。
