@@ -31,7 +31,7 @@ class GraphPhaseTests(unittest.TestCase):
         modules = {}
         for name, attrs in {
             "sglang.srt.runtime_context": dict(get_spec=lambda: state, get_disagg=lambda: state),
-            "sglang.srt.speculative.dflash_info": dict(DFlashDraftInputV2=Draft),
+            "sglang.srt.speculative.dflash_info_v2": dict(DFlashDraftInputV2=Draft),
         }.items():
             mod = types.ModuleType(name)
             mod.__dict__.update(attrs)
@@ -111,7 +111,7 @@ class VerifyMetadataTests(unittest.TestCase):
                             return output, True
                     self_outer = self
                     obj = NS(block_size=7, device="cpu", dfly_config=NS(mask_token_id=0),
-                             _block_offsets=torch.arange(7), target_worker=object(),
+                             _block_offsets=torch.arange(7), target_worker=NS(model_runner=NS(decode_cuda_graph_runner=object())),
                              model_runner=NS(req_to_token_pool=NS(req_to_token=None)))
                     scope = dict(torch=torch, DFlashVerifyInput=Verify,
                                  CaptureHiddenMode=NS(FULL="full"),
@@ -126,6 +126,48 @@ class VerifyMetadataTests(unittest.TestCase):
                     self.assertEqual(batch.seq_lens_sum, original_sum)
                     self.assertEqual(seen[0]["draft_token"].view(2, 7)[:, 0].tolist(), [11, 22])
                     self.assertEqual(seen[0]["positions"].tolist(), list(range(10, 17)) + list(range(20, 27)))
+
+    def test_eager_defers_metadata_and_restores_cpu_lengths(self):
+        for fail in (False, True):
+            lengths = torch.tensor([10, 20])
+            batch = NS(seq_lens=lengths, seq_lens_cpu=lengths, seq_lens_sum=30,
+                       req_pool_indices=torch.tensor([4, 9]))
+            calls = []
+            output = object()
+            def init_new(incoming, runner, **kwargs):
+                calls.append("init_new")
+                self.assertEqual(incoming.seq_lens_cpu.tolist(), [17, 27])
+                if fail:
+                    raise RuntimeError("init failed")
+                return output
+            modules = {}
+            for name, attrs in {
+                "sglang.srt.model_executor.forward_batch_info": dict(ForwardMode=NS(TARGET_VERIFY="verify")),
+                "sglang.srt.speculative.spec_utils": dict(prepare_mamba_track_for_verify=lambda batch: calls.append("mamba")),
+            }.items():
+                mod = types.ModuleType(name)
+                mod.__dict__.update(attrs)
+                modules[name] = mod
+            runner = NS(decode_cuda_graph_runner=None, req_to_token_pool=NS(req_to_token=None))
+            obj = NS(block_size=7, device="cpu", dfly_config=NS(mask_token_id=0),
+                     _block_offsets=torch.arange(7), model_runner=runner,
+                     target_worker=NS(model_runner=runner))
+            def verify(**kwargs):
+                return NS(**kwargs, kv_loc_plan=None, kv_loc_cols=None)
+            scope = dict(torch=torch, DFlashVerifyInput=verify,
+                         CaptureHiddenMode=NS(FULL="full"),
+                         ForwardBatch=NS(init_new=init_new),
+                         assign_extend_cache_locs_func=lambda **kwargs: torch.arange(14))
+            fn = extract("hcu_sglang/speculative_dfly/worker.py", "DFlyWorkerV2", "_prepare_verify", scope)
+            with patch.dict(sys.modules, modules):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "init failed"):
+                        fn(obj, batch, NS(bonus_tokens=torch.tensor([11, 22])))
+                else:
+                    self.assertIs(fn(obj, batch, NS(bonus_tokens=torch.tensor([11, 22]))), output)
+            self.assertEqual(calls, ["mamba", "init_new"])
+            self.assertIs(batch.seq_lens_cpu, lengths)
+            self.assertEqual(batch.seq_lens_sum, 30)
 
     def test_idle_preserves_global_graph_decision(self):
         for allowed in (False, True):

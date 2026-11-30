@@ -46,11 +46,11 @@ class DFlyAlgorithm(CustomSpecAlgo):
         if cfg.disaggregation_mode not in ("null", "decode") or cfg.enable_lora:
             raise ValueError("DFLY supports only non-PD or PD decode, and no LoRA")
         if cfg.disaggregation_mode == "decode":
-            if cfg.kv_cache_dtype not in ("auto", "bfloat16") or cfg.dtype not in (
+            if cfg.kv_cache_dtype not in ("auto", "bfloat16", "fp8_e4m3") or cfg.dtype not in (
                 "auto",
                 "bfloat16",
             ):
-                raise ValueError("DFLY PD decode requires BF16 target KV and dtype")
+                raise ValueError("DFLY PD decode requires BF16/E4M3 target KV and BF16 dtype")
             if not cfg.disable_prefill_cuda_graph:
                 raise ValueError("DFLY PD decode requires prefill graph disabled")
         if cfg.speculative_draft_model_path not in (None, cfg.model_path):
@@ -97,7 +97,7 @@ def local_decode_graph_vote(original, *, local_batch, disable_cuda_graph):
             and local_batch is not None
             and not local_batch.forward_mode.is_idle()
         ):
-            from sglang.srt.speculative.dflash_info import DFlashDraftInputV2
+            from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
             if not isinstance(local_batch.spec_info, DFlashDraftInputV2):
                 return False
     return original(local_batch=local_batch, disable_cuda_graph=disable_cuda_graph)

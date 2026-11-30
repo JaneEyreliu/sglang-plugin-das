@@ -5433,3 +5433,10 @@ current_dsa target_verify 分支将统一查询长度的 host-list torch.tensor 
 移除 DFLY 专用 Graph 环境开关与读取函数。正式 HY4 DFLY 默认允许 decode Graph，`--disable-cuda-graph` 统一关闭；prefill Graph 继续关闭。PD 首步 eager、跨 DP 首步投票和 verify 异常恢复保留。idle worker 保留 prepare_for_verify 提供的全局 Graph 标记。HY4-Flash 继续要求 eager。CPU 回归覆盖默认开启、显式关闭、首步、idle、Flash/prefill 限制及 DP8 同步条件。此次未重启模型，GPU capture/replay 待复验。
 
 本轮检查：Graph 8 项、DP-DFLY 5 项、DP 6 项、FP8 2 项通过，另有 4 项按 HCU opt-in/部署源码条件跳过。启动参数采集验证正式版默认 Graph、正式版显式 eager、Flash eager 三种组合，bash 语法检查通过。默认启动脚本移除正式版硬编码的 disable-cuda-graph，Flash 保留 eager。L0 与导览快照检查通过；验证目录的运行时 CSV 快照按现有构建工具重新生成后完成检查。当前没有完整模型 GPU 复验，FP8 Graph capture/replay 待验证。
+
+
+## DFLY Graph 投票导入修复（2026-11-30）
+
+当前运行 SGLang 的 DFlashDraftInputV2 定义在 dflash_info_v2，而非 dflash_info。修复 local_decode_graph_vote 的实际导入路径，并调整 GraphPhaseTests 模拟模块与运行环境一致。此前模拟模块错误地提供了旧路径，未覆盖真实导入失败。原 FP8 BS4 trace 显式关闭 Graph；后续 Graph 尝试因外部终止或模型加载 OOM 未到 replay，不构成 GPU Graph 验证。此次只执行针对性 CPU 投票回归与语法检查，GPU capture/replay 尚未验证。
+
+同批保留此前验证过的 PD FP8 KV 入口放行与 eager VERIFY 元数据去重。后者在无 decode graph runner 时由 EagerRunner 最终规划，Graph 分支沿用 prepare_for_verify；补充 CPU 成功/异常恢复回归。真实运行环境已确认旧模块无 DFlashDraftInputV2、新模块存在，并以真实类验证四种 Graph 投票场景。FP8 eager BS4 的8-rank Prof 已完成；FP8 Graph GPU 复验仍受共享节点显存占用阻塞。
