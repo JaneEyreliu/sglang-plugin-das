@@ -22,6 +22,33 @@ def fixture(dim, device="cpu"):
 
 
 class DFlyFP8Tests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1", "HCU opt-in")
+    def test_lightop_request_local_dedup_preserves_causal_rows(self):
+        for dim in (512, 576):
+            raw, reference = fixture(dim, "cuda")
+            indices = torch.full((14, 2176), -1, dtype=torch.int32, device="cuda")
+            counts = torch.empty(14, dtype=torch.int32, device="cuda")
+            for row in range(14):
+                req, position = divmod(row, 7)
+                values = [65, 1, 65] + list(range(20 + req * 7, 21 + req * 7 + position))
+                indices[row, :len(values)] = torch.tensor(values, device="cuda")
+                counts[row] = len(values)
+            before = raw.clone()
+            original = indices.clone()
+            original_counts = counts.clone()
+            compact, mapped = kv.gather_draft_kv(raw, indices, dim, tokens_per_request=7, valid_lengths=counts)
+            for row in range(14):
+                valid = indices[row] >= 0
+                torch.testing.assert_close(compact[mapped[row, valid].long(), 0],
+                                           reference[indices[row, valid].long()], rtol=0, atol=0)
+                self.assertTrue(bool((mapped[row, ~valid] == -1).all()))
+            if dim == 576:
+                self.assertEqual(int(mapped[0, 0]), int(mapped[1, 0]))
+                self.assertNotEqual(int(mapped[0, 0]), int(mapped[7, 0]))
+            torch.testing.assert_close(raw, before)
+            torch.testing.assert_close(indices, original)
+            torch.testing.assert_close(counts, original_counts)
+
     def test_packed_scales_rope_and_physical_indices(self):
         indices = torch.tensor([[65, 1, -1, 65], [0, 72, 1, -1]], dtype=torch.int32)
         for dim in (512, 576):

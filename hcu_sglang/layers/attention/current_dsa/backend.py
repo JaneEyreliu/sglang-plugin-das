@@ -3001,9 +3001,13 @@ class DeepseekSparseAttnBackend(
         ):
             from hcu_sglang.speculative_dfly.kv_cache import gather_draft_kv
             packed_dim = kv_cache.shape[-1]
-            kv_cache, page_table_1 = gather_draft_kv(kv_cache, page_table_1, q_all.shape[-1])
+            kv_cache, page_table_1 = gather_draft_kv(
+                kv_cache, page_table_1, q_all.shape[-1],
+                tokens_per_request=getattr(self, "dfly_fp8_tokens_per_request", 1),
+                valid_lengths=topk_length,
+            )
             if q_all.shape[0] and not getattr(self, "_dfly_fp8_read_logged", False):
-                logger.info("DFLY FP8 KV read active: packed_dim=%d, head_dim=%d, selected_rows=%d",
+                logger.info("DFLY LightOp FP8 KV read active: packed_dim=%d, head_dim=%d, staging_rows=%d",
                             packed_dim, q_all.shape[-1], kv_cache.shape[0])
                 self._dfly_fp8_read_logged = True
         flash_mla_sparse_fwd = get_flashmla_op("flash_mla_sparse_fwd", is_hcu=_is_hcu)

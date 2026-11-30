@@ -33,6 +33,7 @@ class DFlyDPTests(unittest.TestCase):
                                       use_fused_topk=False, dsa_decode_impl="flashmla_kv", dfly_fp8_draft=False)
             def propose(**kwargs):
                 self.assertEqual(backend.dfly_fp8_draft, fp8)
+                self.assertEqual(backend.dfly_fp8_tokens_per_request, 7)
                 self.assertTrue(backend.use_fused_topk)
                 self.assertEqual(backend.dsa_decode_impl, "flashmla_sparse")
                 raise RuntimeError("draft failure")
@@ -48,6 +49,7 @@ class DFlyDPTests(unittest.TestCase):
             self.assertIs(backend.forward_metadata, original)
             self.assertFalse(backend.use_fused_topk)
             self.assertFalse(backend.dfly_fp8_draft)
+            self.assertEqual(backend.dfly_fp8_tokens_per_request, 1)
             self.assertEqual(backend.dsa_decode_impl, "flashmla_kv")
 
     def test_logical_capture_refreshes_decode_rows_during_mixed_prefill(self):

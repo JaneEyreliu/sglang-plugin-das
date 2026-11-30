@@ -261,7 +261,9 @@ class HYV4FlashDFly(nn.Module):
         fused_topk = backend.use_fused_topk
         decode_impl = backend.dsa_decode_impl
         fp8_draft = getattr(backend, "dfly_fp8_draft", False)
+        fp8_tokens_per_request = getattr(backend, "dfly_fp8_tokens_per_request", 1)
         backend.dfly_fp8_draft = backend.dsa_kv_cache_store_fp8
+        backend.dfly_fp8_tokens_per_request = width
         backend.use_fused_topk = True
         backend.dsa_decode_impl = "flashmla_sparse"
         try:
@@ -277,6 +279,7 @@ class HYV4FlashDFly(nn.Module):
             backend.use_fused_topk = fused_topk
             backend.dsa_decode_impl = decode_impl
             backend.dfly_fp8_draft = fp8_draft
+            backend.dfly_fp8_tokens_per_request = fp8_tokens_per_request
         block_ids[:, 1:] = drafts
         self.candidates_out[:num_rows].copy_(input_ids)
 
