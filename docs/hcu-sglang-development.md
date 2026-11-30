@@ -5423,3 +5423,7 @@ Graph 候选整理至本地分支 codex/hy4-dfly-graph-record-20261130，未推�
 ### HY4 fake-prefill DFLY 状态合并（2026-11-30）
 
 允许正式版 PD decode 使用 fake transfer backend。合并 prebuilt 与已有 DFLY 状态的 decode batch 时，若一侧缺少 spec_info，则清空合并批次的该状态，使 worker 重新执行首次 decode seeding，避免局部状态与合并后的请求索引错位。双侧均有状态时保留原 merge_batch 行为。此前实际 bs2 fake-prefill trace 是运行证据；本次未新增 GPU 验证，fake-prefill 不等价于真实 PD KV 传输或输出质量验收。
+
+### Verify 查询长度设备端构造候选（2026-11-30）
+
+current_dsa target_verify 分支将统一查询长度的 host-list torch.tensor 改为设备端 torch.full，保持 batch_size、int32、device 及 speculative_num_draft_tokens 不变，避免该处 host-list 到设备的拷贝。仅保存为性能候选；语法与结构检查不证明调度空隙或端到端性能改善，本次没有 GPU A/B 验证。此改动不删除或优化 _quantize_k_cache_fast_kernel。
