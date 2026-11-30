@@ -1,3 +1,10 @@
+import os
+
+
+def experimental_dfly_graph_enabled():
+    return os.environ.get("HCU_HY4_DFLY_GRAPH") == "1"
+
+
 def requested(cfg):
     return cfg.enable_dp_attention or cfg.attn_dp_size > 1
 
@@ -31,10 +38,10 @@ def validate_profile(cfg, *, flash=False):
         cfg.enable_dp_lm_head
         and cfg.kv_cache_dtype in ("auto", "bfloat16", "fp8_e4m3")
         and cfg.dtype in ("auto", "bfloat16")
-        and cfg.disable_cuda_graph
+        and (cfg.disable_cuda_graph or (not flash and experimental_dfly_graph_enabled()))
         and cfg.disable_prefill_cuda_graph
     ):
-        raise ValueError("HY4 DP8 DFLY requires DP lm_head, BF16 dtype, BF16/E4M3 KV and eager execution")
+        raise ValueError("HY4 DP8 DFLY requires DP lm_head, BF16 dtype, BF16/E4M3 KV, prefill graph disabled, and eager execution or HCU_HY4_DFLY_GRAPH=1")
 
 
 def prepare(batch, rows):
