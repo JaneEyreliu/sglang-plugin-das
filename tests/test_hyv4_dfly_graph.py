@@ -1,5 +1,4 @@
 import ast
-import os
 import runpy
 import sys
 import types
@@ -24,14 +23,13 @@ def load_function(name, scope):
 
 
 class GraphPhaseTests(unittest.TestCase):
-    def vote(self, *, opt_in=True, algorithm="DFLY", disagg="decode",
+    def vote(self, *, algorithm="DFLY", disagg="decode",
              ready=True, idle=False, absent=False, disabled=False):
         class Draft:
             pass
         state = NS(speculative_algorithm=algorithm, disaggregation_mode=disagg)
         modules = {}
         for name, attrs in {
-            "hcu_sglang.models.hyv4_dp": dict(experimental_dfly_graph_enabled=lambda: opt_in),
             "sglang.srt.runtime_context": dict(get_spec=lambda: state, get_disagg=lambda: state),
             "sglang.srt.speculative.dflash_info": dict(DFlashDraftInputV2=Draft),
         }.items():
@@ -64,10 +62,10 @@ class GraphPhaseTests(unittest.TestCase):
                 self.assertFalse(result)
                 self.assertEqual(len(calls), 1)
 
-    def test_opt_out_and_other_algorithms_delegate(self):
-        for kwargs in ({"opt_in": False}, {"algorithm": "EAGLE"}, {"disagg": "null"}):
+    def test_disabled_graph_and_other_algorithms_delegate(self):
+        for kwargs in ({"disabled": True}, {"algorithm": "EAGLE"}, {"disagg": "null"}):
             result, calls = self.vote(ready=False, **kwargs)
-            self.assertTrue(result)
+            self.assertEqual(result, not kwargs.get("disabled", False))
             self.assertEqual(len(calls), 1)
 
 
@@ -139,7 +137,7 @@ class VerifyMetadataTests(unittest.TestCase):
                     return self.forward, allowed
             obj = NS(device="cpu", block_size=7,
                      _target_worker=NS(forward_batch_generation=lambda **kw: calls.append(kw)))
-            scope = dict(torch=torch, experimental_dfly_graph_enabled=lambda: True,
+            scope = dict(torch=torch,
                          get_parallel=lambda: NS(attn_dp_enabled=True), DFlashVerifyInput=Verify,
                          CaptureHiddenMode=NS(FULL="full"), GenerationBatchResult=lambda **kw: NS(**kw),
                          make_draft_input_v2=lambda **kw: NS(**kw))
@@ -156,7 +154,6 @@ class GraphConfigTests(unittest.TestCase):
             for name, attrs in {
                 "sglang.srt.arg_groups.overrides": dict(resolving_view=lambda args: args),
                 "sglang.srt.utils.hf_transformers_utils": dict(get_config=lambda *args, **kw: None),
-                "hcu_sglang.models.hyv4_dp": dict(experimental_dfly_graph_enabled=lambda: True),
                 "sglang.srt.environ": dict(envs=NS(SGLANG_SCHEDULER_SKIP_ALL_GATHER=NS(get=lambda: skip))),
             }.items():
                 mod = types.ModuleType(name)
@@ -167,7 +164,7 @@ class GraphConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     fn(object(), cfg)
 
-    def test_formal_opt_in_keeps_flash_and_prefill_rejected(self):
+    def test_native_switch_controls_formal_and_flash_graph(self):
         cfg = NS(max_running_requests=16, attn_dp_size=8, tp_size=8, ep_size=8,
                  dp_size=1, moe_dense_tp_size=1, moe_a2a_backend="deepep",
                  attn_cp_size=1, dcp_size=1, pp_size=1, enable_prefill_cp=False,
@@ -176,16 +173,16 @@ class GraphConfigTests(unittest.TestCase):
                  deepep_mode="normal", enable_dp_lm_head=True, kv_cache_dtype="bfloat16",
                  dtype="bfloat16", disable_cuda_graph=False, disable_prefill_cuda_graph=True)
         validate = runpy.run_path(str(ROOT / "hcu_sglang/models/hyv4_dp.py"))["validate_profile"]
-        with patch.dict(os.environ, {"HCU_HY4_DFLY_GRAPH": "0"}):
-            with self.assertRaises(ValueError):
-                validate(cfg)
-        with patch.dict(os.environ, {"HCU_HY4_DFLY_GRAPH": "1"}):
+        validate(cfg)
+        with self.assertRaises(ValueError):
+            validate(cfg, flash=True)
+        cfg.disable_cuda_graph = True
+        validate(cfg)
+        validate(cfg, flash=True)
+        cfg.disable_prefill_cuda_graph = False
+        with self.assertRaises(ValueError):
             validate(cfg)
-            with self.assertRaises(ValueError):
-                validate(cfg, flash=True)
-            cfg.disable_prefill_cuda_graph = False
-            with self.assertRaises(ValueError):
-                validate(cfg)
+
 
 
 if __name__ == "__main__":

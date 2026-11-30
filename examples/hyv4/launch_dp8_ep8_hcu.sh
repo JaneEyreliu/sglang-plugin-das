@@ -9,6 +9,7 @@ export SGLANG_PLUGINS=hcu
 export HCU_SLIMQUANT=0
 export HCU_DEEPEP_BRIDGE=0
 unset SGLANG_USE_W4A8_MASKED_HIPC SGLANG_USE_W4A8_CONTIGUOUS_HIPC SGLANG_W4A8_TPMOE_BACKEND SGLANG_ENABLE_CP_V2
+graph_args=()
 case "$model" in
   formal)
     MODEL_PATH="$MODEL_ROOT/Hy4-Channel-INT4-w4a8"
@@ -16,6 +17,7 @@ case "$model" in
     export SGLANG_DSA_FUSE_TOPK=0
     ;;
   flash)
+    graph_args=(--disable-cuda-graph)
     MODEL_PATH="$MODEL_ROOT/Hy4-flash-Channel-INT4-w4a8"
     export SGLANG_EXTERNAL_MODEL_PACKAGE=hcu_sglang.models.hyv4_flash.external
     export SGLANG_DSA_FUSE_TOPK=1
@@ -41,7 +43,7 @@ exec python3 -m hcu_sglang.launch_server \
   --quantization slimquant_w4a8_marlin --kv-cache-dtype fp8_e4m3 \
   --attention-backend dsa \
   --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
-  --disable-prefill-cuda-graph --disable-cuda-graph \
+  --disable-prefill-cuda-graph "${graph_args[@]}" \
   --context-length 8192 --chunked-prefill-size 16384 \
   --max-running-requests 64 --max-total-tokens 16384 \
   --mem-fraction-static 0.90 --host 0.0.0.0 --port 18026 "$@"

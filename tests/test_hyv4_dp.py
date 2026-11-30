@@ -125,8 +125,13 @@ class Hyv4DPTests(unittest.TestCase):
         for flash in (False, True):
             mod.validate_profile(SimpleNamespace(**dfly), flash=flash)
             mod.validate_profile(SimpleNamespace(**dict(dfly, kv_cache_dtype="fp8_e4m3")), flash=flash)
+            if flash:
+                with self.assertRaises(ValueError):
+                    mod.validate_profile(SimpleNamespace(**dict(dfly, disable_cuda_graph=False)), flash=True)
+            else:
+                mod.validate_profile(SimpleNamespace(**dict(dfly, disable_cuda_graph=False)))
             for key, value in [("enable_dp_lm_head", False), ("kv_cache_dtype", "fp8_e5m2"),
-                               ("dtype", "float16"), ("disable_cuda_graph", False),
+                               ("dtype", "float16"),
                                ("disable_prefill_cuda_graph", False)]:
                 with self.subTest(flash=flash, key=key), self.assertRaises(ValueError):
                     mod.validate_profile(SimpleNamespace(**dict(dfly, **{key: value})), flash=flash)

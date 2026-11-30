@@ -87,14 +87,14 @@ class DFlyDPTests(unittest.TestCase):
         class Verify:
             def __init__(self, **kwargs):
                 self.kwargs = kwargs
-                self.forward = SimpleNamespace(can_run_decode_cuda_graph=True)
+                self.forward = SimpleNamespace(can_run_decode_cuda_graph=False)
             def prepare_for_verify(self, incoming, target):
                 self.assert_batch = incoming
                 calls.append(("prepare", incoming, self.kwargs))
                 return self.forward, False
         def target_forward(**kwargs):
             calls.append(("target", kwargs))
-        scope = dict(torch=torch, experimental_dfly_graph_enabled=lambda: False, get_parallel=lambda: SimpleNamespace(attn_dp_enabled=True), DFlashVerifyInput=Verify,
+        scope = dict(torch=torch, get_parallel=lambda: SimpleNamespace(attn_dp_enabled=True), DFlashVerifyInput=Verify,
                      CaptureHiddenMode=SimpleNamespace(FULL="full"), GenerationBatchResult=lambda **kw: SimpleNamespace(**kw),
                      make_draft_input_v2=lambda **kw: SimpleNamespace(**kw))
         obj = SimpleNamespace(device="cpu", block_size=7, _target_worker=SimpleNamespace(forward_batch_generation=target_forward))

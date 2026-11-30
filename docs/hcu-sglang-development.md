@@ -5427,3 +5427,9 @@ Graph 候选整理至本地分支 codex/hy4-dfly-graph-record-20261130，未推�
 ### Verify 查询长度设备端构造候选（2026-11-30）
 
 current_dsa target_verify 分支将统一查询长度的 host-list torch.tensor 改为设备端 torch.full，保持 batch_size、int32、device 及 speculative_num_draft_tokens 不变，避免该处 host-list 到设备的拷贝。仅保存为性能候选；语法与结构检查不证明调度空隙或端到端性能改善，本次没有 GPU A/B 验证。此改动不删除或优化 _quantize_k_cache_fast_kernel。
+
+### DFLY 统一使用原生 decode Graph 开关（2026-11-30）
+
+移除 DFLY 专用 Graph 环境开关与读取函数。正式 HY4 DFLY 默认允许 decode Graph，`--disable-cuda-graph` 统一关闭；prefill Graph 继续关闭。PD 首步 eager、跨 DP 首步投票和 verify 异常恢复保留。idle worker 保留 prepare_for_verify 提供的全局 Graph 标记。HY4-Flash 继续要求 eager。CPU 回归覆盖默认开启、显式关闭、首步、idle、Flash/prefill 限制及 DP8 同步条件。此次未重启模型，GPU capture/replay 待复验。
+
+本轮检查：Graph 8 项、DP-DFLY 5 项、DP 6 项、FP8 2 项通过，另有 4 项按 HCU opt-in/部署源码条件跳过。启动参数采集验证正式版默认 Graph、正式版显式 eager、Flash eager 三种组合，bash 语法检查通过。默认启动脚本移除正式版硬编码的 disable-cuda-graph，Flash 保留 eager。L0 与导览快照检查通过；验证目录的运行时 CSV 快照按现有构建工具重新生成后完成检查。当前没有完整模型 GPU 复验，FP8 Graph capture/replay 待验证。

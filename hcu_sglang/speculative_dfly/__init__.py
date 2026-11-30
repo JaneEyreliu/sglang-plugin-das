@@ -27,11 +27,10 @@ class DFlyAlgorithm(CustomSpecAlgo):
         from sglang.srt.utils.hf_transformers_utils import get_config
 
         cfg = resolving_view(server_args)
-        from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
-        if experimental_dfly_graph_enabled() and not cfg.disable_cuda_graph:
+        if not cfg.disable_cuda_graph:
             from sglang.srt.environ import envs
             if cfg.attn_dp_size != 8:
-                raise ValueError("Experimental DFLY graph requires HY4 formal attention DP8")
+                raise ValueError("DFLY graph requires HY4 formal attention DP8")
             if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
                 raise ValueError("DFLY graph requires SGLANG_SCHEDULER_SKIP_ALL_GATHER=0")
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
@@ -52,12 +51,8 @@ class DFlyAlgorithm(CustomSpecAlgo):
                 "bfloat16",
             ):
                 raise ValueError("DFLY PD decode requires BF16 target KV and dtype")
-            from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
-            if not (
-                (cfg.disable_cuda_graph or experimental_dfly_graph_enabled())
-                and cfg.disable_prefill_cuda_graph
-            ):
-                raise ValueError("DFLY PD decode requires prefill graph disabled and eager execution or HCU_HY4_DFLY_GRAPH=1")
+            if not cfg.disable_prefill_cuda_graph:
+                raise ValueError("DFLY PD decode requires prefill graph disabled")
         if cfg.speculative_draft_model_path not in (None, cfg.model_path):
             raise ValueError("DFLY requires the draft bundled with the target checkpoint")
         if cfg.speculative_draft_attention_backend is not None:
@@ -94,8 +89,7 @@ def resolve_aux_hidden_state(original, **kwargs):
 
 
 def local_decode_graph_vote(original, *, local_batch, disable_cuda_graph):
-    from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
-    if experimental_dfly_graph_enabled():
+    if not disable_cuda_graph:
         from sglang.srt.runtime_context import get_disagg, get_spec
         if (
             get_spec().speculative_algorithm == "DFLY"

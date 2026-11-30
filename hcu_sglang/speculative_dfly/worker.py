@@ -1,6 +1,5 @@
 from typing import Optional
 
-from hcu_sglang.models.hyv4_dp import experimental_dfly_graph_enabled
 from hcu_sglang.speculative_dfly.utils import commit_accept
 
 import torch
@@ -237,8 +236,6 @@ class DFlyWorkerV2(BaseSpecWorker):
                 capture_hidden_mode=CaptureHiddenMode.FULL,
             )
             forward_batch, _ = verify_input.prepare_for_verify(batch, self._target_worker)
-            if not experimental_dfly_graph_enabled():
-                forward_batch.can_run_decode_cuda_graph = False
             self._target_worker.forward_batch_generation(
                 batch=None,
                 forward_batch=forward_batch,
