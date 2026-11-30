@@ -5419,3 +5419,7 @@ profile-off单次测量492.487与510.216 token/s，只能记本轮观测，不�
 ### 本地提交检查（2026-11-30）
 
 Graph 候选整理至本地分支 codex/hy4-dfly-graph-record-20261130，未推送。此次重新执行 8 项 Graph CPU 测试全部通过；DP-DFLY 5 项测试为 4 通过、1 跳过。离线导览重建与 --check、ci/l0_gate.py 通过。此前 S4 Graph 实机记录为历史证据，本次仅整理提交，没有重启服务或重做 GPU 验证；没有验证完整输出质量。导览本次只重建文档快照，未重新做浏览器视觉验收。
+
+### HY4 fake-prefill DFLY 状态合并（2026-11-30）
+
+允许正式版 PD decode 使用 fake transfer backend。合并 prebuilt 与已有 DFLY 状态的 decode batch 时，若一侧缺少 spec_info，则清空合并批次的该状态，使 worker 重新执行首次 decode seeding，避免局部状态与合并后的请求索引错位。双侧均有状态时保留原 merge_batch 行为。此前实际 bs2 fake-prefill trace 是运行证据；本次未新增 GPU 验证，fake-prefill 不等价于真实 PD KV 传输或输出质量验收。

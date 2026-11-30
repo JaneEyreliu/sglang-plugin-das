@@ -649,8 +649,10 @@ class ScheduleBatch(_NativeScheduleBatch):
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
         self.is_prefill_only = self.is_prefill_only and other.is_prefill_only
 
-        if self.spec_info:
+        if self.spec_info is not None and other.spec_info is not None:
             self.spec_info.merge_batch(other.spec_info)
+        elif self.spec_info is not None or other.spec_info is not None:
+            self.spec_info = None
 
 
 

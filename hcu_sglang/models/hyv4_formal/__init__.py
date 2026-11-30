@@ -50,7 +50,7 @@ def formal_defaults(server_args, hf_config):
     # head as one stream (hidden) and cannot capture its decode graph.
     # DP8 decode supports the decode CUDA graph.
     pd_mode = cfg.disaggregation_mode in ("prefill", "decode")
-    if pd_mode and cfg.disaggregation_transfer_backend != "mooncake":
+    if pd_mode and cfg.disaggregation_transfer_backend not in ("mooncake", "fake"):
         raise ValueError("HY4 formal HCU PD requires the mooncake transfer backend")
     if cfg.disaggregation_mode == "decode" and (
         not dp_enabled
