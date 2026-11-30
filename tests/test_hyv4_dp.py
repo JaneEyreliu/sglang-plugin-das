@@ -124,7 +124,8 @@ class Hyv4DPTests(unittest.TestCase):
                     disable_prefill_cuda_graph=True)
         for flash in (False, True):
             mod.validate_profile(SimpleNamespace(**dfly), flash=flash)
-            for key, value in [("enable_dp_lm_head", False), ("kv_cache_dtype", "fp8_e4m3"),
+            mod.validate_profile(SimpleNamespace(**dict(dfly, kv_cache_dtype="fp8_e4m3")), flash=flash)
+            for key, value in [("enable_dp_lm_head", False), ("kv_cache_dtype", "fp8_e5m2"),
                                ("dtype", "float16"), ("disable_cuda_graph", False),
                                ("disable_prefill_cuda_graph", False)]:
                 with self.subTest(flash=flash, key=key), self.assertRaises(ValueError):

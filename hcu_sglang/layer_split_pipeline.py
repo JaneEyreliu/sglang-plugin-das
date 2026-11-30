@@ -33,7 +33,7 @@ def validate_pipeline(view):
 
 @lru_cache(maxsize=None)
 def adapt_model_adjustments(original):
-    from hcu_adapter.lightop_metadata import rewrite_resolution_function
+    from hcu_adapter.infra.lightop_metadata import rewrite_resolution_function
 
     adapted = rewrite_resolution_function(original, _replace_pipeline_guard)
     logger.info("HCU DSA pipeline validation uses official model resolution, source_sha256=%s",

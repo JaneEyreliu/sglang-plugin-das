@@ -15,7 +15,6 @@ def validate_profile(cfg):
         # the full KV before writing the pool, so CP rank 0 alone transfers the
         # CP-replicated KV to the decode ranks. PD decode never enables CP.
         and cfg.disaggregation_mode in ("null", "prefill")
-        and not cfg.enable_dsa_cache_layer_split
     ):
         raise ValueError("HY4 formal prefill CP requires interleave TP8/CP8/EP8, DeepEP, dense TP1, without MTP, DP, PP, DCP or cache sharding; PD is supported as prefill only")
 

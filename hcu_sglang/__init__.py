@@ -103,6 +103,8 @@ def register() -> None:
     quick_all_reduce.register_hooks()
     distributed.register_hooks()
     disaggregation.register_hooks()
+    from hcu_sglang import hicache_pool_fix
+    hicache_pool_fix.register_hooks()
     kernel_compat.register_hooks()
     from hcu_sglang import sampling
     sampling.register_hooks()

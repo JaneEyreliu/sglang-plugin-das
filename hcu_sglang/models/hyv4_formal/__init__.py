@@ -66,7 +66,6 @@ def formal_defaults(server_args, hf_config):
     unsupported = {
         "speculative decoding": cfg.speculative_algorithm not in (None, "DFLY"),
         "DCP": cfg.dcp_size > 1,
-        "HiCache": cfg.enable_hierarchical_cache,
         "HiSparse": cfg.enable_hisparse,
         "PD": cfg.disaggregation_mode not in ("null", "prefill", "decode"),
         "MoE A2A": cfg.moe_a2a_backend != "none" and not (cfg.enable_prefill_cp or dp_enabled),
