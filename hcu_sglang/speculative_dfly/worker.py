@@ -13,7 +13,7 @@ from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
-from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_schedule, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -141,6 +141,11 @@ class DFlyWorkerV2(BaseSpecWorker):
             return self._forward_prefill(batch, on_publish)
         if batch.forward_mode.is_idle():
             return self._forward_idle(batch, on_publish)
+        if (
+            get_disagg().disaggregation_mode == "decode"
+            and not isinstance(batch.spec_info, DFlashDraftInputV2)
+        ):
+            return self._forward_pd_first_decode(batch, on_publish)
         return self._forward_decode(batch, on_publish)
 
     def _forward_prefill(self, batch: ScheduleBatch, on_publish):
@@ -166,6 +171,58 @@ class DFlyWorkerV2(BaseSpecWorker):
         result.next_draft_input = make_draft_input_v2(
             bonus_tokens=result.next_token_ids, new_seq_lens=batch.seq_lens
         )
+        return result
+
+    def _forward_pd_first_decode(self, batch: ScheduleBatch, on_publish):
+        """Seed the draft state on the first decode after PD.
+
+        PD decode starts from PREBUILT and has no prefill hidden/topk in this
+        process. Run one plain target decode step for the bonus token, capture
+        the target hidden and indexer top-k into the draft state, then let the
+        next round use the regular DFLY loop.
+        """
+        if batch.input_ids is None:
+            # The PREBUILT transition relays the prefill bonus token; resolve it
+            # here if the overlap relay did not already materialize it.
+            batch.input_ids = torch.tensor(
+                [req.output_ids[-1] for req in batch.reqs],
+                dtype=torch.int64,
+                device=self.device,
+            )
+        result = self.target_worker.forward_batch_generation(
+            batch, capture_hidden_mode=CaptureHiddenMode.LAST
+        )
+        hidden = result.logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError(
+                "DFLY PD first decode did not capture the target hidden state"
+            )
+        bs = batch.batch_size()
+        self.state.write(
+            req_pool_indices=batch.req_pool_indices,
+            hidden=hidden[:bs],
+            topk=self._topk_capture[:, :bs],
+        )
+        result.logits_output.hidden_states = None
+        bonus_tokens = result.next_token_ids
+        new_seq_lens = batch.seq_lens + 1
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+        # Draft-input tensors stay on the device: the overlap relay copies them
+        # into GPU buffers. The result processor wants CPU token ids instead.
+        result.next_draft_input = make_draft_input_v2(
+            bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens
+        )
+        result.next_token_ids = bonus_tokens.cpu()
+        # One plain decode token per request: report a one-wide block so the
+        # spec-v2 result path settles exactly one committed token.
+        result.accept_lens = torch.ones(
+            len(batch.reqs), dtype=torch.int32, device="cpu"
+        )
+        result.speculative_num_draft_tokens = 1
+        result.speculative_output_stride = 1
+        result.num_non_draft_tokens_per_req = 1
+        result.new_seq_lens = new_seq_lens
         return result
 
     def _forward_idle(self, batch, on_publish):

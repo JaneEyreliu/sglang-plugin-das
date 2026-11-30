@@ -396,7 +396,7 @@ class ScheduleBatch(_NativeScheduleBatch):
         if hasattr(self, "attn_cp_metadata") and self.attn_cp_metadata is not None:
             self.attn_cp_metadata = None
 
-        if not self.spec_algorithm.is_none():
+        if not self.spec_algorithm.is_none() and self.spec_info is not None:
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
             from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 
@@ -405,6 +405,15 @@ class ScheduleBatch(_NativeScheduleBatch):
             self.mamba_decode_batch_idx_cpu = None
             spec_prepare_for_decode(self)
             return
+        if not self.spec_algorithm.is_none():
+            # PD decode has no draft input yet; prepare the first step as a
+            # plain decode and let the worker seed the draft state from it.
+            from sglang.srt.runtime_context import get_disagg
+
+            if get_disagg().disaggregation_mode != "decode":
+                raise RuntimeError(
+                    "Speculative decoding requires spec_info outside PD decode"
+                )
 
         # Beam member rows ride this decode batch: append them to the row
         # tensors before allocation so alloc_for_decode covers them too.

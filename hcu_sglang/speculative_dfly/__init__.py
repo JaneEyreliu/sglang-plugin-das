@@ -37,8 +37,16 @@ class DFlyAlgorithm(CustomSpecAlgo):
             if not any(arch in architectures for arch in ("HYV4VLForConditionalGeneration", "HYV4FlashForConditionalGeneration")):
                 raise ValueError("DFLY attention DP requires HY4 or HY4-Flash")
             validate_profile(cfg, flash="HYV4FlashForConditionalGeneration" in architectures)
-        if cfg.disaggregation_mode != "null" or cfg.enable_lora:
-            raise ValueError("DFLY does not support PD or LoRA")
+        if cfg.disaggregation_mode not in ("null", "decode") or cfg.enable_lora:
+            raise ValueError("DFLY supports only non-PD or PD decode, and no LoRA")
+        if cfg.disaggregation_mode == "decode":
+            if cfg.kv_cache_dtype not in ("auto", "bfloat16") or cfg.dtype not in (
+                "auto",
+                "bfloat16",
+            ):
+                raise ValueError("DFLY PD decode requires BF16 target KV and dtype")
+            if not (cfg.disable_cuda_graph and cfg.disable_prefill_cuda_graph):
+                raise ValueError("DFLY PD decode requires eager execution")
         if cfg.speculative_draft_model_path not in (None, cfg.model_path):
             raise ValueError("DFLY requires the draft bundled with the target checkpoint")
         if cfg.speculative_draft_attention_backend is not None:
