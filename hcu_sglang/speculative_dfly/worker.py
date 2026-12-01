@@ -1,6 +1,11 @@
+import logging
 from typing import Optional
 
 from hcu_sglang.speculative_dfly.utils import commit_accept
+from hcu_sglang.speculative_dfly.simulated_acceptance import (
+    resolve_simulation,
+    simulated_accept,
+)
 
 import torch
 
@@ -29,6 +34,9 @@ from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
 
+logger = logging.getLogger(__name__)
+
+
 class DFlyWorkerV2(BaseSpecWorker):
     def __init__(
         self,
@@ -39,6 +47,7 @@ class DFlyWorkerV2(BaseSpecWorker):
     ):
         super().__init__()
         self.server_args = server_args
+        self._simulate_acceptance = resolve_simulation(server_args)
         self._target_worker = target_worker
         self._draft_worker = None
         self.model_runner = target_worker.model_runner
@@ -50,6 +59,12 @@ class DFlyWorkerV2(BaseSpecWorker):
         self.block_size = int(get_spec().speculative_num_draft_tokens)
         if self.block_size != self.dfly_config.block_size:
             raise ValueError("DFly draft and verify block sizes disagree")
+        if self._simulate_acceptance is not None:
+            logger.warning(
+                "DFLY fake-prefill simulated acceptance: commit length=%s "
+                "(includes bonus), method=%s, token_mode=%s; benchmark output only",
+                *self._simulate_acceptance,
+            )
         self._tp_sync = SpecTpSync(get_dp_tp_group())
         self._block_offsets = torch.arange(
             self.block_size, dtype=torch.int64, device=self.device
@@ -275,6 +290,8 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch, draft_input, candidates, logits_output.next_token_logits
         )
         out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
+        if self._simulate_acceptance is not None and self._simulate_acceptance[2] == "fixed":
+            out_tokens.fill_(100)
         new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
@@ -362,6 +379,13 @@ class DFlyWorkerV2(BaseSpecWorker):
         return verify_forward_batch
 
     def _accept(self, batch, draft_input, candidates, next_token_logits):
+        if self._simulate_acceptance is not None:
+            return simulated_accept(
+                candidates, next_token_logits, self._simulate_acceptance,
+                lambda value: self._tp_sync.sync(
+                    SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, value
+                ),
+            )
         sampling_info = batch.sampling_info
         if sampling_info is not None:
             apply_dflash_verify_logits_adjustments(

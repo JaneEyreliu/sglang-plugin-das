@@ -5690,3 +5690,21 @@ delivery, as requested. Existing service/benchmark evidence is not reused.
 新增typed bool `SGLANG_HY4_INDEXER_BF16_HEAD_WEIGHTS`，默认false。只在HCU和HY4配置构造Indexer时启用，恢复旧HIP的BF16 weights_proj模块调用；后续缩放与logits权重仍为FP32。不开开关时保持原FP32 GEMM，GLM-next显式FP32优先级和非HY4分支保持。DSA融合/LoRA专用分支的实际命中需独立验证，未强制改写。
 
 本次CPU分支测试3项通过：开关模型/设备范围、默认FP32与BF16模块调用、GLM显式FP32优先级。新增GPU测试在S7隔离副本通过，覆盖两种精度的1/4/16/28行，共24组改变输入的Graph重放，投影和缩放输出均与各自eager参考逐值一致。前序真实21层权重、504组合成输入对照中，M28普通输入的投影与缩放后权重相对L2误差中位数约0.166%，9组Graph对照通过；存在近零符号变化，不代表真实TopK或完整模型质量通过。本次没有修改服务启动参数或部署服务。
+
+
+## 2026-12-01：整理 DFLY fake-prefill 模拟接受长度
+
+将已有测试仓的模拟接受长度实现整理到提交仓，单独提交；不包含 MLP 或
+SwiGLU 算子优化。新增 `speculative_dfly/simulated_acceptance.py`，在 worker
+初始化时解析已有上游环境变量，在验收入口启用模拟分支。接受数量与 bonus
+分别同步，后续状态提交和序列长度沿用正常路径；fixed 模式统一输出 token 100。
+使用方法及 75% 与提交长度 5.5 的关系见 [配置管理](configuration.md#dfly-fake-prefill-模拟接受长度)。
+
+本次验证：在 S2 容器中针对本机整理文件运行 7 项 CPU 回归，覆盖启停范围、
+无效配置、边界、bonus、TP 同步顺序、小数期望和 worker 状态提交。
+此前 S2 FP8 KV、DFLY block7、Graph、实际 BS4 的服务日志与 trace 已验证
+该模拟路径；这是历史运行证据，本次整理未重启服务，也未重新验证模型输出质量。
+
+本次另通过 L0 结构/文档链接检查、导览重建与快照一致性检查及 diff 空白检查。
+本机未安装 torch，7 项运行回归使用本机整理文件的逐字节副本在已有 S2 容器执行；
+未启动 GPU 服务。运行时清单重生成仅修正本机换行形式，无语义变更。

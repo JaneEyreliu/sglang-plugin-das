@@ -288,3 +288,29 @@ DeepGEMM 分发，即使 runner 和 A2A backend 分别选择 `deep_gemm`、`deep
 它控制未融合的head投影helper；独立的DSA indexer融合、LoRA专用分支和prefill split-op不被强行重写。部署使用这些分支时需独立确认实际命中。HY4默认FP32路径在关闭开关时完全沿用。
 
 21层真实正式模型权重、504组合成输入的组件对照中，M28普通输入的相对L2误差中位数约0.17%；有近零符号变化。9组动态输入Graph重放与各自eager一致。真实Indexer TopK与模型输出质量尚未验证，不能把BF16输出当作与FP32逐值等价。
+
+
+## DFLY fake-prefill 模拟接受长度
+
+仅在 `--disaggregation-mode decode --disaggregation-transfer-backend fake`
+且 `SGLANG_SIMULATE_ACC_LEN>0` 时启用，复用上游模拟接受长度采样器。
+默认关闭；真实传输和普通推理保持原有验收流程。
+
+```bash
+export SGLANG_SIMULATE_ACC_LEN=5.5
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=fixed
+```
+
+长度包含 bonus token。DFLY block=7 有 6 个草稿位置，接受率为
+`(平均提交长度 - 1) / 6`；设置 5.5 对应 75%。`match-expected`
+会在提交长度 5 和 6 之间采样，并非每步都提交相同长度；需要每步固定时使用整数。
+`multinomial` 沿用上游分布。采样结果限制在 1 到 block 大小之间。
+
+`fixed` 将输出 token 填为 100；`real-draft-token` 保留草稿 token，并在
+同步后的接受边界选择 target argmax 作为 bonus。两种模式均为模拟验收，
+只能用于性能测试，不能用于模型输出质量判断。接受边界先经 TP 同步，
+再决定 bonus、提交状态及下一轮序列长度。
+
+对应开发入口为 `hcu-plugin-dev`；输入为 DFLY block、提交长度、fake decode
+配置和上游版本，交付边界为模拟验收的状态一致性及测试证据。
