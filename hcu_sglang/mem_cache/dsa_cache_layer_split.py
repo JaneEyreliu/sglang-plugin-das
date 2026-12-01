@@ -1397,13 +1397,30 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             has_history=has_history,
         )
 
-    def _get_layer_prefetch_stream(self):
+    def prefetch_layer_buffers(
+        self,
+        layer_id: Optional[int],
+        *,
+        has_history: bool = True,
+        default_sync: bool = True,
+    ) -> None:
+        if layer_id is None:
+            return
+        current_stream = self.device_module.current_stream()
+        prefetch_stream = self._get_layer_prefetch_stream(default_sync=default_sync)
+        if prefetch_stream != current_stream:
+            prefetch_stream.wait_stream(current_stream)
+        with self.device_module.stream(prefetch_stream):
+            self.prefetch_index_buffer(layer_id, has_history=has_history)
+            self.prefetch_kv_buffer(layer_id, has_history=has_history)
+
+    def _get_layer_prefetch_stream(self, *, default_sync: bool = True):
         # HCU draft broadcasts use a separate communicator and can stall on
         # a side stream after HiCache reload. Match the GLM5-Next path: keep
         # both draft Main-KV and Index-K on the forward stream, while target
         # layers use the configured prefetch stream.
         if self.shares_layer_split_scratch or os.environ.get(
-            "SGLANG_HCU_LAYER_SPLIT_SYNC_PREFETCH", "1"
+            "SGLANG_HCU_LAYER_SPLIT_SYNC_PREFETCH", "1" if default_sync else "0"
         ) == "1":
             return self.device_module.current_stream()
         return self.kv_broadcast_stream

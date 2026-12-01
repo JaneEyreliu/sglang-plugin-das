@@ -53,6 +53,7 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV2MoE,
 )
 from hcu_sglang.models import hyv4_dp as dp_runtime
+from hcu_sglang.models.hyv4_formal.layersplit import prepare_layer_split_forward
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import BumpAllocator, get_device_capability, is_cuda
 
@@ -921,6 +922,8 @@ class HYV4DecoderLayer(nn.Module):
         forward_batch,
         zero_allocator,
         prev_topk_indices=None,
+        prefetch_layer_kv=None,
+        next_full_attention_layer_id=None,
     ):
         hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         try:
@@ -937,6 +940,8 @@ class HYV4DecoderLayer(nn.Module):
             hidden_states, topk_indices = hidden_states
         else:
             topk_indices = None
+        if prefetch_layer_kv is not None:
+            prefetch_layer_kv(next_full_attention_layer_id)
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, DeepseekV2MoE):
@@ -1005,14 +1010,23 @@ class HYV4Model(nn.Module):
             dtype=torch.float32,
             device=hidden_states.device,
         )
+        prefetch_layer_kv = prepare_layer_split_forward(
+            forward_batch,
+            self.start_layer if self.start_layer < self.end_layer else None,
+        )
         with _ihc_forward_mode(forward_batch):
-            for layer in self.layers[self.start_layer : self.end_layer]:
+            for layer_id in range(self.start_layer, self.end_layer):
+                layer = self.layers[layer_id]
                 hidden_states, topk_indices = layer(
                     positions,
                     hidden_states,
                     forward_batch,
                     zero_allocator,
                     topk_share.topk_indices,
+                    prefetch_layer_kv=prefetch_layer_kv,
+                    next_full_attention_layer_id=(
+                        layer_id + 1 if layer_id + 1 < self.end_layer else None
+                    ),
                 )
                 topk_share.update(topk_indices)
             if not self.pp_group.is_last_rank:

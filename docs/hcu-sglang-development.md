@@ -5708,3 +5708,74 @@ SwiGLU 算子优化。新增 `speculative_dfly/simulated_acceptance.py`，在 wo
 本次另通过 L0 结构/文档链接检查、导览重建与快照一致性检查及 diff 空白检查。
 本机未安装 torch，7 项运行回归使用本机整理文件的逐字节副本在已有 S2 容器执行；
 未启动 GPU 服务。运行时清单重生成仅修正本机换行形式，无语义变更。
+
+## 2026-12-01 HY4 formal LayerSplit compact page plan and next-layer prefetch
+
+This incremental patch targets the current plugin `393f9b5` worktree with the
+HY4 W4A8 MegaMoE compatibility changes already present, official SGLang
+`baa9befa38`, and adapter `4451637`. It does not include or replace those
+MegaMoE changes. The control-flow reference is SGLang-DAS 0.5.18 HY4-preview:
+`communicator_dsa_cp.py` and `hunyuan_v4.py`. Formal HY4 keeps its current IHC
+layer boundaries, TopK sharing and CP-v2 input lifecycle.
+
+The formal model now builds one Main-KV page plan at model entry from the
+global request table, prefix lengths and unsharded `out_cache_loc`. The
+existing pool installs history-first compact slots before any attention
+reader or writer. Each layer's persistent owner storage and request/TopK
+metadata stay physical; Main-KV scratch writes and final MLA reads use the
+existing compact translation. Index-K retains physical scratch and metadata;
+its existing packed-history broadcast remains controlled by
+`SGLANG_HCU_COMPACT_INDEX_BROADCAST` (default `1`). Direct compact Index-K mode
+is not enabled by this patch. Zero-history batches mark scratch ready without
+broadcasting old contents, including the first layer.
+
+A per-forward callable prefetches the first local layer, then the next local
+layer after attention and before the current layer's IHC finish/MLP stages.
+Index-K is enqueued before Main-KV on the same selected stream and dedicated
+communicator; skip-TopK layers retain the pool's Index-K no-op. The final local
+layer does not prefetch beyond the local interval. No new ForwardBatch field,
+global batch cache, Hook target or runtime dependency on the old fork is added.
+Every new eligible forward rebuilds the plan, including reuse of the same
+ForwardBatch object. Ineligible CP/mode/TBO/speculative/graph/metadata paths
+clear a previous plan and retain the full-buffer path.
+
+The paired prefetch entry selects the side stream by default only for this
+formal HY4 CP path. It first waits for current-stream users of scratch, and
+the existing pending-event consumers wait before writing or reading the next
+layer. Existing callers retain the synchronous default. Explicit
+`SGLANG_HCU_LAYER_SPLIT_SYNC_PREFETCH=1` forces synchronous prefetch, `0` selects
+the side stream, and shared draft scratch always stays synchronous.
+
+Validation uses `tests/runtime/hyv4_formal_layersplit_cpu.py` with devices
+hidden. Five CPU cases retain native ForwardBatch construction, the registered
+DSA parent/pool constructor, and the actual formal model/decoder forward
+bodies. Model weights, attention/MLP/IHC math, GPU scatter/gather and stream
+execution are fixtures. CPU stream/event recording verifies launch order and
+consumer waits; it is not a HIP stream execution result. Two real Gloo ranks
+add owner/non-owner history payloads, physical Index-K writes/commit, compact
+Main-KV current writes and public MLA reads. Inputs include duplicate and
+fragmented history pages, a partially occupied prefix page, a shared
+history/current page, current-only pages and zero history. The original
+model forward fails the same regression before its first attention read
+because no page plan has been installed.
+
+Run the five CPU cases and the two-rank lane separately from the plugin root
+with this fixed official source and adapter on PYTHONPATH:
+
+```bash
+HIP_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= SGLANG_ENABLE_JIT_DEEPGEMM=0 \
+PYTHONDONTWRITEBYTECODE=1 python3 tests/runtime/hyv4_formal_layersplit_cpu.py -v
+HIP_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= SGLANG_ENABLE_JIT_DEEPGEMM=0 \
+PYTHONDONTWRITEBYTECODE=1 python3 tests/runtime/hyv4_formal_layersplit_cpu.py --gloo
+```
+
+These are source/control-flow, CPU tensor and Gloo transport checks. HIP/RCCL,
+GPU numerical equivalence, actual communication/MLP overlap, CUDA Graph,
+HiCache, MTP, service readiness, accuracy and TTFT/throughput are not run.
+The final artifact is checked and tested in a disposable copy; the running
+checkout and existing logs are not modified and no service is started.
+
+The additional seven-case `test_hyv4_layersplit_migration.py` suite has four
+existing HiCache fixture errors on both the original and candidate trees:
+missing `layout` / `_host_layer_index`. The error-node sets are identical;
+that suite is not reported as passing and its fixtures are not changed here.
