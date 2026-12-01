@@ -2206,8 +2206,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_indices_offset_override=topk_offset_chunk,
             )
             topk_result[start:end] = raw_topk_chunk
-            if align_mqa_requests:
-                del logits_chunk
+            del logits_chunk
 
         if align_mqa_requests and group_slices and not _HCU_MQA_REQUEST_SPLIT_LOGGED:
             logger.info(

@@ -5779,3 +5779,32 @@ The additional seven-case `test_hyv4_layersplit_migration.py` suite has four
 existing HiCache fixture errors on both the original and candidate trees:
 missing `layout` / `_host_layer_index`. The error-node sets are identical;
 that suite is not reported as passing and its fixtures are not changed here.
+
+## HY4 DFLY 非贪心采样适配（2026-12-01，组件验证）
+
+在 feat/hy4 的 43ea248 基线上选择迁移社区 main f76a32de 的目标分布语义，保留 HCU DP8/EP8/PD 配置门及原生 target-only verifier。通过 AROUND 包装 build_speculative_verify_target_probs，仅 DFLY 使用新实现，其余算法完整委托已有绑定。稠密路径先 top-p 后 top-k；已有 CPU metadata 提供有限 max_top_k 时，稀疏路径以原词表保留质量校正 top-p。缺少该提示时使用稠密路径，不从设备同步读取最大 k。最后应用 min-p；混合批次的 greedy 行按 argmax 构造 one-hot，即使最大值并列也只输出一个 token。继续使用旧版 SamplingBatchInfo 的 need_*_sampling 字段，TOP_K_ALL 仍支持全词表 top-p。
+
+请求拒绝 grammar/logprobs；非贪心请求要求 sampler 可用，worker 再次检查并在缺失时抛错，禁止静默改为贪心。adapter 的 sampling 桥负责启动期发布 renorm、已缓存别名和 HCU tree sampler，不在 plugin 重复全局换绑。未修改 SGLang 核心、PD 调度或并行限制。
+
+回归入口为 tests/test_hyv4_dfly_sampling.py（联合分布反例、全词表、temperature/min-p、逐请求 k、greedy tie 和变输入 Graph）、tests/test_hyv4_dp_dfly.py 的非贪心准入/同步检查，以及 tests/test_hyv4_dfly.py 的请求检查。HCU 对拍与变输入 Graph 为 15 passed / 1 skipped，CPU 组合桥接/采样/既有 DP Graph 为 45 passed / 10 skipped，另有 10 个 subtests 通过。完整启动中独立 Missing 占位对象绕过 identity 匹配的问题已增加反例并修复；S3 原生 verifier 最终复核运行 8192 次采样，被过滤 token 未被采样，最大概率绝对误差约 0.00874（阈值 0.018）；专项 HCU 检查包含变输入 Graph。
+
+本次在指定 S3 容器完成组件复核；完整 PD 非贪心模型请求、数据集精度、吞吐和多 rank 随机一致性仍需模型验证确认。此前 greedy PD 的 193/200 不作为本轮采样结果。原目录另有 indexer 临时 logits 释放修复，交付时独立标注覆盖，不混入本次采样的来源声明。
+
+## DSA 分块 logits 生命周期修复（2026-12-01）
+
+每个 ragged logits 分块完成 top-k 并写入输出后，无条件释放 logits_chunk；此前仅在 align_mqa_requests 为真时释放。tests/runtime/dsa_mqa_schedule.py 增加弱引用回归，断言上一块 logits 在下一块分配前已释放，并检查三块输出结果。S3 该套件 5 项通过；旧实现负例在同一生命周期断言失败。用户在 bench 运行期间反馈已包含此修改、未出现 OOM；本提交不声明测得显存峰值降幅或吞吐收益。
+
+## HiCache 与 DSA layer split 的 Index-K 层映射修复（2026-12-01，组件验证）
+
+HY4 的 device Index-K 缓存按 indexer_layer_ids 紧凑存储；HiCache 的 per-layer 接口使用模型局部层号。原 hicache_pool_fix 仅在 init_kv_buffer 时临时改写类属性，恢复后 load_to_device_per_layer 与 _backup_from_device_per_layer 仍直接用模型层号下标访问紧凑列表，导致越界或取到其他 CP rank 的空占位。
+
+沿现有 hicache_pool_fix 注册入口，改为 HiCache 实例持有模型局部层号视图，初始化时只临时替换该实例的 device_pool/draft 引用，结束后恢复原对象身份；回载、逐层写回使用相同视图。缺失 indexer 层不再借用第一层 buffer；CP 非归属层不传输，声明为本 rank 所有但没有实际存储的层明确报错。视图直接读取实际 buffer，不调用带 transfer-counter 等待或 owner broadcast 的 attention getter。现有批量写回继续使用初始化生成的同序指针表。保留 packed draft 的独立设备层号和 host 尾部层号。
+
+参考 JaneEyreliu/sglang-das 的 feat/hy4_dcp_adapt 固定提交 46dd83713d95be37bd8def944a88e9ea2640af47 中统一获取 scaled/BF16 缓存的思路；该旧分支的 memory_pool_host.py 布局和接口不同，未整文件移植。BF16 device buffer 仅在视图中按字节重解释，未做数值转换。SGLang 0.5.22 核心源码未修改。
+
+adapter 的 kvcacheio_triton 对标量地址先显式转为 uint64 再转指针；非空传输拒绝空或越界地址，空操作仍提前返回。此检查不能代替 plugin 的层归属和 buffer 映射。
+
+S3 后续组件复核已完成：tests/test_hyv4_hicache_fp8.py 的回归包含稀疏层映射、异常恢复和 CP 空存储检查；完整 HiCache 组件入口 8 项通过，两种布局 × 8 个 CP 层归属范围共 16 组真实缓存往返逐字节一致，峰值 GPU 张量分配 814080 字节。未重启既有服务；真实 CP8 多 rank、完整模型精度和端到端性能未在本轮复测。修改前文件以完整原文件名追加 .bak 保存在各自原目录；备份不纳入提交。
+
+S5 后续组件验证：8 项回归通过；layer_first/page_first × 8 个 CP 层归属范围共 16 组真实拷贝逐字节一致，packed draft 和正式 Hook 入口通过，两仓 L0 通过。此为单卡模拟 CP 归属，未验证真实 8 rank collective、完整 PD 模型、GSM8K 或端到端性能。验证脚本和原始证据保存在部署目录的 logs，源码哈希随独立验证记录保存。运行时未追加同步或其他实验降级。
+>>>>>>> 3281896e5b82365d6fb6f71a57242565b81ec0e4

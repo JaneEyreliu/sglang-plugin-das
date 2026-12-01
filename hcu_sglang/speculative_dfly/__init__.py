@@ -73,8 +73,11 @@ class DFlyAlgorithm(CustomSpecAlgo):
 def validate_request(original, req, enable_overlap, *args, **kwargs):
     from sglang.srt.runtime_context import get_spec
     if get_spec().speculative_algorithm == "DFLY":
-        if req.return_logprob or req.sampling_params.top_k != 1 or req.grammar is not None:
-            return "DFLY currently requires greedy decoding without grammar or logprobs"
+        if req.return_logprob or req.grammar is not None:
+            return "DFLY does not support grammar or logprobs"
+        from sglang.srt.speculative.dflash_utils import is_dflash_sampling_verify_available
+        if req.sampling_params.top_k > 1 and not is_dflash_sampling_verify_available():
+            return "DFLY non-greedy verification is unavailable on this build/device"
     return original(req, enable_overlap, *args, **kwargs)
 
 
@@ -155,6 +158,7 @@ def register_hooks():
     if _registered:
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from .sampling import build_target_probs
 
     @SpeculativeAlgorithm.register("DFLY", supports_overlap=True, spec_class=DFlyAlgorithm)
     def worker_factory(server_args):
@@ -162,6 +166,7 @@ def register_hooks():
         return DFlyWorkerV2
 
     HookRegistry.register("sglang.srt.speculative.dflash_utils.validate_dflash_request", validate_request, HookType.AROUND)
+    HookRegistry.register("sglang.srt.speculative.dflash_utils.build_speculative_verify_target_probs", build_target_probs, HookType.AROUND)
     HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn._local_decode_cuda_graph_vote", local_decode_graph_vote, HookType.AROUND)
     HookRegistry.register("sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state.resolve_spec_aux_hidden_state_config", resolve_aux_hidden_state, HookType.AROUND)
     HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run", next_pd_decode_batch, HookType.AROUND)
