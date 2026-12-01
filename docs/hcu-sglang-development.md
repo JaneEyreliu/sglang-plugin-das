@@ -5721,3 +5721,17 @@ SwiGLU 算子优化。新增 `speculative_dfly/simulated_acceptance.py`，在 wo
 ## DSA 分块 logits 生命周期修复（2026-12-01）
 
 每个 ragged logits 分块完成 top-k 并写入输出后，无条件释放 logits_chunk；此前仅在 align_mqa_requests 为真时释放。tests/runtime/dsa_mqa_schedule.py 增加弱引用回归，断言上一块 logits 在下一块分配前已释放，并检查三块输出结果。S3 该套件 5 项通过；旧实现负例在同一生命周期断言失败。用户在 bench 运行期间反馈已包含此修改、未出现 OOM；本提交不声明测得显存峰值降幅或吞吐收益。
+
+## HiCache 与 DSA layer split 的 Index-K 层映射修复（2026-12-01，组件验证）
+
+HY4 的 device Index-K 缓存按 indexer_layer_ids 紧凑存储；HiCache 的 per-layer 接口使用模型局部层号。原 hicache_pool_fix 仅在 init_kv_buffer 时临时改写类属性，恢复后 load_to_device_per_layer 与 _backup_from_device_per_layer 仍直接用模型层号下标访问紧凑列表，导致越界或取到其他 CP rank 的空占位。
+
+沿现有 hicache_pool_fix 注册入口，改为 HiCache 实例持有模型局部层号视图，初始化时只临时替换该实例的 device_pool/draft 引用，结束后恢复原对象身份；回载、逐层写回使用相同视图。缺失 indexer 层不再借用第一层 buffer；CP 非归属层不传输，声明为本 rank 所有但没有实际存储的层明确报错。视图直接读取实际 buffer，不调用带 transfer-counter 等待或 owner broadcast 的 attention getter。现有批量写回继续使用初始化生成的同序指针表。保留 packed draft 的独立设备层号和 host 尾部层号。
+
+参考 JaneEyreliu/sglang-das 的 feat/hy4_dcp_adapt 固定提交 46dd83713d95be37bd8def944a88e9ea2640af47 中统一获取 scaled/BF16 缓存的思路；该旧分支的 memory_pool_host.py 布局和接口不同，未整文件移植。BF16 device buffer 仅在视图中按字节重解释，未做数值转换。SGLang 0.5.22 核心源码未修改。
+
+adapter 的 kvcacheio_triton 对标量地址先显式转为 uint64 再转指针；非空传输拒绝空或越界地址，空操作仍提前返回。此检查不能代替 plugin 的层归属和 buffer 映射。
+
+S3 后续组件复核已完成：tests/test_hyv4_hicache_fp8.py 的回归包含稀疏层映射、异常恢复和 CP 空存储检查；完整 HiCache 组件入口 8 项通过，两种布局 × 8 个 CP 层归属范围共 16 组真实缓存往返逐字节一致，峰值 GPU 张量分配 814080 字节。未重启既有服务；真实 CP8 多 rank、完整模型精度和端到端性能未在本轮复测。修改前文件以完整原文件名追加 .bak 保存在各自原目录；备份不纳入提交。
+
+S5 后续组件验证：8 项回归通过；layer_first/page_first × 8 个 CP 层归属范围共 16 组真实拷贝逐字节一致，packed draft 和正式 Hook 入口通过，两仓 L0 通过。此为单卡模拟 CP 归属，未验证真实 8 rank collective、完整 PD 模型、GSM8K 或端到端性能。验证脚本和原始证据保存在部署目录的 logs，源码哈希随独立验证记录保存。运行时未追加同步或其他实验降级。

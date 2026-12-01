@@ -6,6 +6,7 @@ from unittest.mock import patch
 import torch
 
 from hcu_sglang.mem_cache import hyv4_staged_backup as staged
+from hcu_sglang import hicache_pool_fix as fix
 
 
 class Hyv4HiCacheFP8Tests(unittest.TestCase):
@@ -59,6 +60,41 @@ class Hyv4HiCacheFP8Tests(unittest.TestCase):
         self.assertEqual(pool._layer_split_staged_src_ptrs.tolist(),
                          [buffers[2].data_ptr(), buffers[5].data_ptr(), buffers[2].data_ptr(), draft.data_ptr()])
 
+    def test_indexer_view_maps_sparse_layers_without_changing_device_storage(self):
+        buffers = [torch.full((2, 4), layer, dtype=torch.uint8) for layer in (0, 1, 5, 9)]
+        device = SimpleNamespace(indexer_layer_ids=(0, 1, 5, 9), layer_num=10,
+                                 start_layer=0, index_k_with_scale_buffer=buffers)
+        host = SimpleNamespace()
+        view = fix._pool_view(host, device)
+        self.assertIs(view.index_k_with_scale_buffer[5], buffers[2])
+        self.assertIs(view.index_k_with_scale_buffer[9], buffers[3])
+        self.assertIsNone(view.index_k_with_scale_buffer[2])
+        self.assertIs(device.index_k_with_scale_buffer, buffers)
+        self.assertIs(fix._pool_view(host, device), view)
+
+    def test_indexer_init_failure_restores_device_and_draft_identity(self):
+        device = SimpleNamespace(indexer_layer_ids=(5,), layer_num=10, start_layer=0,
+                                 index_k_with_scale_buffer=[torch.ones(2, 4)],
+                                 layer_shard_enabled=False)
+        host = SimpleNamespace(device_pool=device, mtp_draft_device_pools=(),
+                               _live_target_layers=[5])
+        def fail(incoming):
+            self.assertIsNot(incoming.device_pool, device)
+            raise RuntimeError("allocation failed")
+        with self.assertRaisesRegex(RuntimeError, "allocation failed"):
+            fix._around_init_kv_buffer(fail, host)
+        self.assertIs(host.device_pool, device)
+        self.assertEqual(host.mtp_draft_device_pools, ())
+
+    def test_indexer_rejects_empty_owned_storage_and_skips_remote_layer(self):
+        device = SimpleNamespace(indexer_layer_ids=(5, 9), layer_num=10, start_layer=0,
+                                 index_k_with_scale_buffer=[torch.empty(0, 4), torch.empty(0, 4)],
+                                 layer_shard_enabled=True, _is_layer_owned=lambda layer: layer == 5)
+        view = fix._pool_view(SimpleNamespace(), device)
+        with self.assertRaisesRegex(ValueError, "no index storage"):
+            fix._transfer_buffer(view, 5)
+        self.assertIsNone(fix._transfer_buffer(view, 9))
+
     @unittest.skipUnless(os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1", "HCU opt-in")
     def test_sharded_indexer_native_backup_and_restore_preserve_packed_pages(self):
         from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
@@ -70,7 +106,8 @@ class Hyv4HiCacheFP8Tests(unittest.TestCase):
         draft_code = ((torch.arange(pages * row_bytes).reshape(pages, row_bytes) + 83) % 251).to(torch.uint8)
         draft_buffer = draft_code.cuda()
         device = SimpleNamespace(layer_shard_enabled=True, device="cuda", layer_num=6,
-                                 index_k_with_scale_buffer=[None, sources[0], None, None, sources[1], None])
+                                 index_k_with_scale_buffer=sources, indexer_layer_ids=(1, 4), start_layer=0,
+                                 _is_layer_owned=lambda layer: layer in (1, 4))
         pool = object.__new__(DSAIndexerPoolHost)
         pool._is_dummy = False
         pool.device_pool = device
@@ -80,7 +117,9 @@ class Hyv4HiCacheFP8Tests(unittest.TestCase):
         pool.layer_num = 3
         pool._live_target_layers = [1, 4]
         pool._device_to_host_layer = {1: 0, 4: 1}
-        pool.mtp_draft_device_pools = (SimpleNamespace(index_k_with_scale_buffer=[draft_buffer]),)
+        pool.mtp_draft_device_pools = (SimpleNamespace(index_k_with_scale_buffer=[draft_buffer],
+                                                      indexer_layer_ids=(0,), layer_num=1,
+                                                      start_layer=0, layer_shard_enabled=False),)
         pool.indexer_page_stride_size = row_bytes
         pool.indexer_layout_dim = pool.layer_num * row_bytes
         pool.index_k_device_ptrs = torch.tensor([b.data_ptr() for b in sources + [draft_buffer]],
@@ -96,23 +135,29 @@ class Hyv4HiCacheFP8Tests(unittest.TestCase):
         torch.cuda.synchronize()
         expected = torch.full_like(pool.index_k_with_scale_buffer, 173)
         for slot, code in enumerate(codes + [draft_code]):
-            expected[torch.tensor([5, 1]), slot, 0] = code[torch.tensor([3, 0])]
+            expected[5, slot, 0].copy_(code[3])
+            expected[1, slot, 0].copy_(code[0])
         torch.testing.assert_close(pool.index_k_with_scale_buffer, expected, rtol=0, atol=0)
         for layer, slot in [(1, 0), (4, 1)]:
             sources[slot].fill_(227)
-            pool.load_to_device_per_layer(device, dst.cuda(), src, layer, "kernel")
+            fix._around_transfer_layer(DSAIndexerPoolHost.load_to_device_per_layer,
+                                       pool, device, dst.cuda(), src, layer, "kernel")
             torch.cuda.synchronize()
             restored = torch.full_like(codes[slot], 227)
-            restored[torch.tensor([3, 0])] = codes[slot][torch.tensor([3, 0])]
+            restored[3].copy_(codes[slot][3])
+            restored[0].copy_(codes[slot][0])
             torch.testing.assert_close(sources[slot].cpu(), restored, rtol=0, atol=0)
         draft_buffer.fill_(227)
-        pool.load_to_device_per_layer(pool.mtp_draft_device_pools[0], dst.cuda(), src, device.layer_num,
-                                     "kernel", is_draft=True)
+        fix._around_transfer_layer(DSAIndexerPoolHost.load_to_device_per_layer,
+                                   pool, pool.mtp_draft_device_pools[0], dst.cuda(), src,
+                                   device.layer_num, "kernel", is_draft=True)
         torch.cuda.synchronize()
         restored = torch.full_like(draft_code, 227)
-        restored[torch.tensor([3, 0])] = draft_code[torch.tensor([3, 0])]
+        restored[3].copy_(draft_code[3])
+        restored[0].copy_(draft_code[0])
         torch.testing.assert_close(draft_buffer.cpu(), restored, rtol=0, atol=0)
-        pool.load_to_device_per_layer(device, dst.cuda(), src, 3, "kernel")
+        fix._around_transfer_layer(DSAIndexerPoolHost.load_to_device_per_layer,
+                                   pool, device, dst.cuda(), src, 3, "kernel")
 
     @unittest.skipUnless(os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1", "HCU opt-in")
     def test_staged_owned_layers_and_native_load_preserve_packed_bytes(self):
@@ -141,14 +186,16 @@ class Hyv4HiCacheFP8Tests(unittest.TestCase):
                 dst = torch.cat((torch.arange(64, 128), torch.arange(256, 320))).long()
                 expected = host.clone()
                 for local, layer in enumerate((2, 5)):
-                    expected[dst, local] = codes[layer][src]
+                    for target, source in zip(dst.tolist(), src.tolist(), strict=True):
+                        expected[target, local].copy_(codes[layer][source])
                 staged.around_backup(lambda *args: self.fail("must use staged backup"), pool, device,
                                      dst.cuda(), src.cuda(), "kernel")
                 torch.cuda.synchronize()
                 torch.testing.assert_close(host[:, :2], expected[:, :2], rtol=0, atol=0)
-                untouched = torch.ones(size, dtype=torch.bool)
-                untouched[dst] = False
-                self.assertTrue(bool((host[untouched] == 173).all()))
+                written = set(dst.tolist())
+                for row in range(size):
+                    if row not in written:
+                        self.assertTrue(bool((host[row] == 173).all()))
                 for local, layer in enumerate((2, 5)):
                     restored = torch.full_like(buffers[layer], 227)
                     transfer_kv_per_layer_mla_pf_lf(
@@ -156,7 +203,8 @@ class Hyv4HiCacheFP8Tests(unittest.TestCase):
                         layer_id=local, item_size=dim, src_layout_dim=layers * dim)
                     torch.cuda.synchronize()
                     golden = torch.full_like(codes[layer], 227)
-                    golden[src] = codes[layer][src]
+                    for source in src.tolist():
+                        golden[source].copy_(codes[layer][source])
                     torch.testing.assert_close(restored.cpu(), golden, rtol=0, atol=0)
 
 
