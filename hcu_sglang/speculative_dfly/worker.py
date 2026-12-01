@@ -206,7 +206,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
         result.logits_output.hidden_states = None
         bonus_tokens = result.next_token_ids
-        new_seq_lens = batch.seq_lens + 1
+        new_seq_lens = batch.seq_lens
         if on_publish is not None:
             on_publish(new_seq_lens)
         # Draft-input tensors stay on the device: the overlap relay copies them

@@ -113,7 +113,8 @@ class DFlyLogicalTopkCapture:
     def record(self, layer_id, indices, forward_batch):
         from sglang.srt.model_executor.forward_context import get_attn_backend
         mode = forward_batch.forward_mode
-        metadata = get_attn_backend().forward_metadata
+        backend = get_attn_backend()
+        metadata = backend.forward_metadata
         if mode.is_target_verify():
             selected = indices
         elif mode.is_extend():
@@ -124,6 +125,9 @@ class DFlyLogicalTopkCapture:
         else:
             return
         valid = selected >= 0
-        table = metadata.page_table_1[:selected.shape[0]]
-        physical = table.gather(1, selected.masked_fill(~valid, 0).long())
+        if getattr(backend, "use_fused_topk", False):
+            physical = backend.prepare_mtp_seed_indices(selected, mode)
+        else:
+            table = metadata.page_table_1[:selected.shape[0]]
+            physical = table.gather(1, selected.masked_fill(~valid, 0).long())
         self.output[:selected.shape[0]].copy_(physical.masked_fill(~valid, -1))

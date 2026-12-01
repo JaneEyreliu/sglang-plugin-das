@@ -67,6 +67,42 @@ class DFlyDPTests(unittest.TestCase):
             extract("hcu_sglang/speculative_dfly/utils.py", "DFlyLogicalTopkCapture", "record", dict(torch=torch))(SimpleNamespace(output=output), 1, ids, batch)
         self.assertEqual(output[:2].tolist(), [[21, 20, -1], [70, -1, -1]])
 
+    def test_fused_capture_uses_native_seed_representation(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        methods = SimpleNamespace(RAGGED="ragged")
+        seed = extract("hcu_sglang/layers/attention/current_dsa/backend.py",
+                       "DeepseekSparseAttnBackend", "prepare_mtp_seed_indices",
+                       dict(torch=torch, TopkTransformMethod=methods))
+        for mode_name in ("decode", "target_verify", "extend"):
+            with self.subTest(mode=mode_name):
+                mode = SimpleNamespace(is_target_verify=lambda: mode_name == "target_verify",
+                                       is_extend=lambda: mode_name == "extend",
+                                       is_decode=lambda: mode_name == "decode")
+                output = torch.full((6, 3), -1, dtype=torch.int32)
+                table = torch.tensor([[50, 51, 0], [70, 71, 72]], dtype=torch.int32)
+                metadata = SimpleNamespace(page_table_1=table,
+                                           page_table_1_flattened=torch.tensor([50, 51, 70, 71, 72], dtype=torch.int32))
+                backend = SimpleNamespace(use_fused_topk=True, forward_metadata=metadata,
+                                          get_topk_transform_method=lambda mode: "ragged" if mode_name == "extend" else "paged")
+                backend.prepare_mtp_seed_indices = lambda ids, mode: seed(backend, ids, mode)
+                if mode_name == "extend":
+                    indices = torch.tensor([[1, 0, -1], [2, -1, -1], [4, 3, 2]], dtype=torch.int32)
+                    expected = [[51, 50, -1], [72, 71, 70]]
+                else:
+                    indices = torch.tensor([[51, 50, -1], [72, 71, 70]], dtype=torch.int32)
+                    expected = indices.tolist()
+                before = indices.clone()
+                batch = SimpleNamespace(forward_mode=mode, extend_seq_lens=torch.tensor([1, 2]))
+                module = types.ModuleType("sglang.srt.model_executor.forward_context")
+                module.get_attn_backend = lambda: backend
+                with patch.dict(sys.modules, {module.__name__: module}):
+                    extract("hcu_sglang/speculative_dfly/utils.py", "DFlyLogicalTopkCapture", "record",
+                            dict(torch=torch))(SimpleNamespace(output=output), 61, indices, batch)
+                self.assertEqual(output[:2].tolist(), expected)
+                torch.testing.assert_close(indices, before)
+
     def test_physical_capture_refreshes_decode_rows(self):
         calls = []
         ids = torch.tensor([[10, 11], [30, 31]], dtype=torch.int32)

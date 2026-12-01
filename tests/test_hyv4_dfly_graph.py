@@ -88,6 +88,7 @@ class VerifyMetadataTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(result.speculative_output_stride, 1)
         self.assertEqual(result.accept_lens.tolist(), [1])
+        self.assertEqual(result.new_seq_lens.tolist(), [10])
 
     def test_restore_on_success_and_planning_failure(self):
         for fail in (False, True):

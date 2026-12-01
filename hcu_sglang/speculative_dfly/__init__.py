@@ -103,6 +103,56 @@ def local_decode_graph_vote(original, *, local_batch, disable_cuda_graph):
     return original(local_batch=local_batch, disable_cuda_graph=disable_cuda_graph)
 
 
+def next_pd_decode_batch(original, scheduler, running_batch):
+    from sglang.srt.runtime_context import get_spec
+
+    if get_spec().speculative_algorithm != "DFLY":
+        return original(scheduler, running_batch=running_batch)
+    from sglang.srt.disaggregation.decode import NextBatchPlan, set_schedule_time_batch
+
+    seed_batch = getattr(scheduler, "_hy4_dfly_seed_batch", None)
+    if seed_batch is not None and seed_batch.spec_info is not None:
+        if running_batch.is_empty():
+            running_batch = seed_batch
+        else:
+            running_batch.merge_batch(seed_batch)
+        seed_batch = None
+        scheduler._hy4_dfly_seed_batch = None
+    if seed_batch is None:
+        new_batch = scheduler.get_new_prebuilt_batch(running_batch)
+        if new_batch is not None:
+            assert scheduler.chunked_req is None
+            scheduler.batch_result_processor.process_batch_result_prebuilt(new_batch)
+            new_batch.filter_batch()
+            if not new_batch.is_empty():
+                if running_batch.is_empty():
+                    running_batch = new_batch
+                    if scheduler.enable_hisparse:
+                        running_batch.hisparse_coordinator = scheduler.hisparse_coordinator
+                elif running_batch.spec_info is not None and new_batch.spec_info is None:
+                    seed_batch = new_batch
+                    scheduler._hy4_dfly_seed_batch = seed_batch
+                else:
+                    running_batch.merge_batch(new_batch)
+    candidate = seed_batch if seed_batch is not None else running_batch
+    if candidate.is_empty():
+        ret = None
+        if seed_batch is not None:
+            scheduler._hy4_dfly_seed_batch = None
+    else:
+        updated = scheduler.update_running_batch(candidate)
+        ret = updated if updated is not None and not updated.is_empty() else None
+        if seed_batch is None:
+            if updated is not None:
+                running_batch = updated
+        elif updated is not None:
+            scheduler._hy4_dfly_seed_batch = ret
+    ret = scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+    if ret is not None:
+        set_schedule_time_batch(ret)
+    return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+
 def register_hooks():
     global _registered
     if _registered:
@@ -117,4 +167,5 @@ def register_hooks():
     HookRegistry.register("sglang.srt.speculative.dflash_utils.validate_dflash_request", validate_request, HookType.AROUND)
     HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn._local_decode_cuda_graph_vote", local_decode_graph_vote, HookType.AROUND)
     HookRegistry.register("sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state.resolve_spec_aux_hidden_state_config", resolve_aux_hidden_state, HookType.AROUND)
+    HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run", next_pd_decode_batch, HookType.AROUND)
     _registered = True

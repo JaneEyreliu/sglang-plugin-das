@@ -567,6 +567,7 @@
     "sglang.srt.mem_cache.ple_state_pool.ShortConvPool.reset_slots",
     "sglang.srt.mem_cache.pool_host.hisparse.HiSparseHostPoolMixin.alloc_paged_token_slots",
     "sglang.srt.mem_cache.pool_host.mha.get_mha_host_pool_cls",
+    "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run",
     "sglang.srt.mem_cache.pool_host.dsa.DSAIndexerPoolHost.backup_from_device_all_layer",
     "sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost._backup_from_device_per_layer",
     "sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost.load_to_device_per_layer",
