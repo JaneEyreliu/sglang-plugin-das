@@ -5631,3 +5631,14 @@ CPU 测试覆盖普通/推测状态被清空、已有长度、KV 分配参数和
 ## 2026-11-23 PR 拆分检查
 
 LightOP MQA planner 修复独立分支重新通过4项接线测试（CPU张量、设备可见）和3项gfx938 GPU/变输入Graph回归。隐藏设备时接线测试收集遇到上游 cutlass_fp8_supported 的 NoneType 比较错误，原失败保留，不记作通过。完整CPU unittest复测195项，仍为3项导入错误、13项跳过。L0与导览快照检查通过；未执行浏览器视觉验收。adapter节点门禁与triage失败另列于两仓PR说明，未以模型精度结果覆盖这些失败。仅准备Draft评审，未重复提交已有RoPE/TopK实现。
+
+
+### HYGON 上游关键正确性修复同步（2026-12-01）
+
+在fork的4ae2fb6基线上，保留44856cd、f096e23和4ae2fb6的HY4 Graph投票、逻辑top-k映射及CPU长度恢复修复。选择合入HYGON main已包含的c08ec4e08f（DSV4 HCU JIT/PD路径、无效MLA行置零、设备端MoE padding及W4A8 SwiGLU limit）和23b5d0d3（HCU paged MQA使用LightOp metadata planner）；同时携带df698d7中的对应W4A8测试夹具和MLA helper AST合同更新。未整体合并main。
+
+配套adapter从4451637选择同步a23594e（NCCL外来PCI拓扑拒绝）、3d46344（FlashMLA可选尾参数）、2e0e108（空PCP query）、603274d（selector保留逻辑顺序）和eb56c90（按真实启动线索选择宿主）。b303d5a、4286b2a为selector双bank路径和启动摘要的前置依赖。fork专有HY4 iHC拒绝日志纳入per-process分类，并移除未选入模块的四个静态日志条目；运行时日志级别不变。
+
+组合专项33项中32项通过、1项GPU opt-in跳过；包含最新HY4调度/Graph/CPU长度回归、DSV4 JIT接线、MQA planner接线及W4A8检查，两个W4A8 GPU对拍最大绝对误差均为0。MQA planner独立GPU测试3项通过，覆盖eager及变输入Graph。adapter启动/兼容性120项通过、50项跳过，selector GPU测试176项通过、63项跳过；CPU算子固定随机种子0在基线和候选各38项通过，未修改测试阈值。
+
+plugin全套512项在最新基线和候选均为32 failures、21 errors、50 skips，失败/错误条目集合一致；adapter全套在基线和候选均因同四个环境相关收集错误中断，不能记全套通过。原始输出、源码及提交映射保存在仓库外的upstream_sync_20261201验证目录。本轮没有重启模型或复跑完整PD GSM8K，之前193/200结果仍只对应原验证版本，不作为本次同步后的整模型验收。
