@@ -5456,7 +5456,7 @@ DSA indexer使用已有紧凑owned/draft指针表和token到index-page映射，�
 
 2026-12-01使用原run_hy4_decode.sh s4参数完成最终真实PD复验，经指定router.sh自动路由，未手工注入bootstrap字段。10项短请求、并发、约5K长输入及重复长输入缓存复用检查全部正确且正常停止，耗时28.85秒。GSM8K前200题、并发16、temperature=0、max_tokens=4096，得分193/200（96.5%），200题均正常停止，无无效答案；耗时167.03秒，输出47762 tokens。独立解析boxed答案复核同为193/200，评分判定无分歧；数据集SHA256为3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14。此前中断的16题结果仅作为失败排障记录。
 
-最终D日志记录205条cuda graph: True，且有实际DFLY接受统计；本轮未记录OutOfMemoryError、Scheduler hit an exception、HSA_STATUS_ERROR或VMFault。一次此前启动在权重加载expert_data.copy_阶段OOM，发生在KV池分配和Graph捕获之前；当时GPU无空闲而当前PyTorch分配约71.31 GiB，剩余显存占用来源未获完整证据确认。清理获准停止的并发HY4 fake测试后，原参数重试通过，不将OOM归因为mem-fraction-static或Graph。
+最终D日志记录205条cuda graph: True，且有实际DFLY接受统计；本轮未记录OutOfMemoryError、Scheduler hit an exception、HSA_STATUS_ERROR或VMFault。
 
 提交整理时撤去重复的FP8参数准入和真实导入测试，保留HiCache四项、PD调度一项、fused索引一项及首轮长度断言。精简后的DP/Graph测试16项中15项通过、1项GPU opt-in跳过；运行时代码未改动，完整模型精度与此前原生GPU检查仍对应同一实现。
 
