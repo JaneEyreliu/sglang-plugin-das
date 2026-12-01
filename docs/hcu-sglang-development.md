@@ -5708,3 +5708,12 @@ SwiGLU 算子优化。新增 `speculative_dfly/simulated_acceptance.py`，在 wo
 本次另通过 L0 结构/文档链接检查、导览重建与快照一致性检查及 diff 空白检查。
 本机未安装 torch，7 项运行回归使用本机整理文件的逐字节副本在已有 S2 容器执行；
 未启动 GPU 服务。运行时清单重生成仅修正本机换行形式，无语义变更。
+## HY4 DFLY 非贪心采样适配（2026-12-01，组件验证）
+
+在 feat/hy4 的 43ea248 基线上选择迁移社区 main f76a32de 的目标分布语义，保留 HCU DP8/EP8/PD 配置门及原生 target-only verifier。通过 AROUND 包装 build_speculative_verify_target_probs，仅 DFLY 使用新实现，其余算法完整委托已有绑定。稠密路径先 top-p 后 top-k；已有 CPU metadata 提供有限 max_top_k 时，稀疏路径以原词表保留质量校正 top-p。缺少该提示时使用稠密路径，不从设备同步读取最大 k。最后应用 min-p；混合批次的 greedy 行按 argmax 构造 one-hot，即使最大值并列也只输出一个 token。继续使用旧版 SamplingBatchInfo 的 need_*_sampling 字段，TOP_K_ALL 仍支持全词表 top-p。
+
+请求拒绝 grammar/logprobs；非贪心请求要求 sampler 可用，worker 再次检查并在缺失时抛错，禁止静默改为贪心。adapter 的 sampling 桥负责启动期发布 renorm、已缓存别名和 HCU tree sampler，不在 plugin 重复全局换绑。未修改 SGLang 核心、PD 调度或并行限制。
+
+回归入口为 tests/test_hyv4_dfly_sampling.py（联合分布反例、全词表、temperature/min-p、逐请求 k、greedy tie 和变输入 Graph）、tests/test_hyv4_dp_dfly.py 的非贪心准入/同步检查，以及 tests/test_hyv4_dfly.py 的请求检查。HCU 对拍与变输入 Graph 为 15 passed / 1 skipped，CPU 组合桥接/采样/既有 DP Graph 为 45 passed / 10 skipped，另有 10 个 subtests 通过。完整启动中独立 Missing 占位对象绕过 identity 匹配的问题已增加反例并修复；S3 原生 verifier 最终复核运行 8192 次采样，被过滤 token 未被采样，最大概率绝对误差约 0.00874（阈值 0.018）；专项 HCU 检查包含变输入 Graph。
+
+本次在指定 S3 容器完成组件复核；完整 PD 非贪心模型请求、数据集精度、吞吐和多 rank 随机一致性仍需模型验证确认。此前 greedy PD 的 193/200 不作为本轮采样结果。原目录另有 indexer 临时 logits 释放修复，交付时独立标注覆盖，不混入本次采样的来源声明。

@@ -798,6 +798,7 @@
     "sglang.srt.rust_extensions.loader.load_rust_extension",
     "sglang.srt.server_args.ServerArgs.add_cli_args",
     "sglang.srt.server_args.ServerArgs.from_cli_args",
+    "sglang.srt.speculative.dflash_utils.build_speculative_verify_target_probs",
     "sglang.srt.speculative.dflash_utils.validate_dflash_request",
     "sglang.srt.speculative.draft_utils.DraftBackendFactory._create_backend",
     "sglang.srt.speculative.draft_utils.DraftBackendFactory._create_dsv4_decode_backend",

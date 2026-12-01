@@ -61,8 +61,13 @@ class DFlyContracts(unittest.TestCase):
         with patch("sglang.srt.runtime_context.get_spec", return_value=types.SimpleNamespace(speculative_algorithm="DFLY")):
             self.assertIsNone(validate_request(original, req, True))
             req.sampling_params = SamplingParams(temperature=0.9)
-            self.assertIn("greedy", validate_request(original, req, True))
-        self.assertEqual(seen, [req])
+            with patch("sglang.srt.speculative.dflash_utils.is_dflash_sampling_verify_available", return_value=True):
+                self.assertIsNone(validate_request(original, req, True))
+            with patch("sglang.srt.speculative.dflash_utils.is_dflash_sampling_verify_available", return_value=False):
+                self.assertIn("unavailable", validate_request(original, req, True))
+            req.grammar = object()
+            self.assertIn("grammar", validate_request(original, req, True))
+        self.assertEqual(seen, [req, req])
 
     def test_public_dispatch(self):
         register_hooks()

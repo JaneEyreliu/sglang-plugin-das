@@ -396,8 +396,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         if (
             sampling_info is not None
             and not sampling_info.is_all_greedy
-            and is_dflash_sampling_verify_available()
         ):
+            if not is_dflash_sampling_verify_available():
+                raise RuntimeError("DFLY non-greedy verification is unavailable on this build/device")
             num_correct_drafts, bonus = (
                 compute_dflash_sampling_correct_drafts_and_bonus(
                     candidates=candidates,

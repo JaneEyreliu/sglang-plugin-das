@@ -22,6 +22,29 @@ def extract(file, cls_name, name, scope):
 
 
 class DFlyDPTests(unittest.TestCase):
+    def test_non_greedy_accept_refuses_missing_sampler_and_keeps_sync(self):
+        for available in (False, True):
+            calls = []
+            expected = (torch.tensor([1]), torch.tensor([8]))
+            scope = dict(torch=torch,
+                         apply_dflash_verify_logits_adjustments=lambda **kw: None,
+                         is_dflash_sampling_verify_available=lambda: available,
+                         compute_dflash_sampling_correct_drafts_and_bonus=lambda **kw: expected,
+                         SpecTpSyncSite=SimpleNamespace(DFLASH_ACCEPT_SAMPLE="sample"))
+            accept = extract("hcu_sglang/speculative_dfly/worker.py", "DFlyWorkerV2", "_accept", scope)
+            worker = SimpleNamespace(block_size=2, _tp_sync=SimpleNamespace(
+                sync=lambda *args: calls.append(args)))
+            batch = SimpleNamespace(sampling_info=SimpleNamespace(is_all_greedy=False))
+            draft = SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
+            if available:
+                actual = accept(worker, batch, draft, torch.tensor([[0, 1]]), torch.ones(2, 9))
+                self.assertTrue(all(a is b for a, b in zip(actual, expected)))
+                self.assertEqual([x[0] for x in calls], ["sample", "sample"])
+            else:
+                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                    accept(worker, batch, draft, torch.tensor([[0, 1]]), torch.ones(2, 9))
+                self.assertFalse(calls)
+
     def test_draft_fp8_scope_restores_backend_after_failure(self):
         import dataclasses
         @dataclasses.dataclass
