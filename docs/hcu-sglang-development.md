@@ -5683,3 +5683,10 @@ The patch is delivered without applying it to the running source tree.
 Full `ServerArgs.resolve_once`, strict plugin loading, GPU execution,
 Graph, service readiness, accuracy, TTFT and throughput are not run for this
 delivery, as requested. Existing service/benchmark evidence is not reused.
+
+
+## HY4 Indexer BF16 head 权重可选路径（2026-12-01）
+
+新增typed bool `SGLANG_HY4_INDEXER_BF16_HEAD_WEIGHTS`，默认false。只在HCU和HY4配置构造Indexer时启用，恢复旧HIP的BF16 weights_proj模块调用；后续缩放与logits权重仍为FP32。不开开关时保持原FP32 GEMM，GLM-next显式FP32优先级和非HY4分支保持。DSA融合/LoRA专用分支的实际命中需独立验证，未强制改写。
+
+本次CPU分支测试3项通过：开关模型/设备范围、默认FP32与BF16模块调用、GLM显式FP32优先级。新增GPU测试在S7隔离副本通过，覆盖两种精度的1/4/16/28行，共24组改变输入的Graph重放，投影和缩放输出均与各自eager参考逐值一致。前序真实21层权重、504组合成输入对照中，M28普通输入的投影与缩放后权重相对L2误差中位数约0.166%，9组Graph对照通过；存在近零符号变化，不代表真实TopK或完整模型质量通过。本次没有修改服务启动参数或部署服务。

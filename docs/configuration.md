@@ -279,3 +279,12 @@ DeepGEMM 分发，即使 runner 和 A2A backend 分别选择 `deep_gemm`、`deep
 更换包后必须重启并重新打包权重、捕获 Graph；不能把 post20261022 的启动目录继续
 置于 `PYTHONPATH` 首位。独立算子测试通过不代表 normal、其他架构或模型数据集已通过。
 验证范围与历史结果见 [开发记录](hcu-sglang-development.md)。
+
+
+### HY4 Indexer head 权重输出精度
+
+`SGLANG_HY4_INDEXER_BF16_HEAD_WEIGHTS` 是 bool，默认 false，默认保持当前FP32投影。服务启动前设置为 `1`，仅对HCU上的 `hy_v4` / `hy_v4_vl` Indexer恢复旧HIP逻辑：使用现有 `weights_proj(x)` 得到BF16结果，再交给原来的gate缩放函数，与FP32 q_scale组合后仍输出FP32。该选项不影响GLM的显式FP32分支或其他模型。设置后需重启服务，不能用于切换已捕获的Graph。
+
+它控制未融合的head投影helper；独立的DSA indexer融合、LoRA专用分支和prefill split-op不被强行重写。部署使用这些分支时需独立确认实际命中。HY4默认FP32路径在关闭开关时完全沿用。
+
+21层真实正式模型权重、504组合成输入的组件对照中，M28普通输入的相对L2误差中位数约0.17%；有近零符号变化。9组动态输入Graph重放与各自eager一致。真实Indexer TopK与模型输出质量尚未验证，不能把BF16输出当作与FP32逐值等价。

@@ -110,6 +110,14 @@ from lightop import attention as lightop_attention, kvcache as lightop_kvcache
 from hcu_sglang.layers.attention.current_dsa.mqa_logits_utils import mqa_logits_free_mem_bytes, mqa_logits_budget_bytes, mqa_logits_free_mem_fraction, mqa_logits_should_chunk, mqa_logits_static_budget_bytes
 
 
+def _hy4_bf16_head_weights_enabled(config):
+    return (
+        _is_hcu
+        and getattr(config, "model_type", "") in ("hy_v4", "hy_v4_vl")
+        and envs.SGLANG_HY4_INDEXER_BF16_HEAD_WEIGHTS.get()
+    )
+
+
 def _hcu_paged_mqa_logits(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -211,6 +219,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         from sglang.srt.configs.model_config import is_glm_moe_dsa
 
         self.hcu_glm_dsa_bf16_head_gates = _is_hcu and is_glm_moe_dsa(config)
+        self.hcu_hy4_bf16_head_gates = _hy4_bf16_head_weights_enabled(config)
         self.use_dsa_indexer_fusion = (
             not self.glm5_next_fp32_head_gates
             and _is_cuda
@@ -585,6 +594,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return weights.float()
         if self.hcu_glm_dsa_bf16_head_gates:
             # The adapter's CUDA facade must preserve native HIP BF16 rounding.
+            weights, _ = self.weights_proj(x)
+            return weights
+        if self.hcu_hy4_bf16_head_gates:
             weights, _ = self.weights_proj(x)
             return weights
         if _is_cuda:
