@@ -69,6 +69,47 @@ class GraphPhaseTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
 
+class GlobalGraphVoteTests(unittest.TestCase):
+    def run_vote(self, remote, **overrides):
+        tree = ast.parse((ROOT / "hcu_sglang/prefill_graph_sync.py").read_text())
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "synchronize_dfly_graph_votes")
+        calls = []
+        def reduce(votes, op, group):
+            calls.append((op, group))
+            votes.copy_(torch.minimum(votes, torch.tensor(remote, dtype=torch.int32)))
+        native = NS(torch=NS(tensor=torch.tensor, int32=torch.int32,
+                            distributed=NS(all_reduce=reduce, ReduceOp=NS(MIN="min"))))
+        scope = {"N": native}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<votes>", "exec"), scope)
+        runtime = types.ModuleType("sglang.srt.runtime_context")
+        algorithm = overrides.pop("algorithm", "DFLY")
+        runtime.get_spec = lambda: NS(speculative_algorithm=algorithm)
+        args = dict(skip_all_gather=True, num_dp_ranks=8, disable_cuda_graph=False,
+                    can_run_decode_cuda_graph=True, can_run_draft_cuda_graph=True,
+                    cpu_group="cpu")
+        args.update(overrides)
+        with patch.dict(sys.modules, {runtime.__name__: runtime}):
+            return scope["synchronize_dfly_graph_votes"](**args), calls
+
+    def test_any_remote_seed_vetoes_graph(self):
+        for remote in ((0, 1), (1, 0), (0, 0), (1, 1)):
+            result, calls = self.run_vote(remote)
+            self.assertEqual(result, tuple(map(bool, remote)))
+            self.assertEqual(calls, [("min", "cpu")])
+
+    def test_local_veto_is_preserved(self):
+        result, _ = self.run_vote((1, 1), can_run_decode_cuda_graph=False)
+        self.assertEqual(result, (False, True))
+
+    def test_unaffected_modes_do_not_collect(self):
+        for overrides in (dict(skip_all_gather=False), dict(num_dp_ranks=1),
+                          dict(disable_cuda_graph=True), dict(algorithm="EAGLE")):
+            result, calls = self.run_vote((0, 0), **overrides)
+            self.assertEqual(result, (True, True))
+            self.assertEqual(calls, [])
+
+
 class VerifyMetadataTests(unittest.TestCase):
     def test_pd_first_decode_is_eager_before_target_dispatch(self):
         batch = NS(input_ids=torch.tensor([11]), can_run_decode_cuda_graph=True,
@@ -190,22 +231,38 @@ class VerifyMetadataTests(unittest.TestCase):
 
 
 class GraphConfigTests(unittest.TestCase):
-    def test_graph_requires_dp8_and_scheduler_all_gather(self):
-        for dp, skip, message in ((False, False, "attention DP8"), (True, True, "SKIP_ALL_GATHER=0")):
-            cfg = NS(disable_cuda_graph=False, enable_dp_attention=False, attn_dp_size=8 if dp else 1)
+    def test_graph_requires_dp8_but_allows_skip_all_gather(self):
+        for dp, skip in ((1, False), (8, False), (8, True)):
+            cfg = NS(
+                disable_cuda_graph=False, enable_dp_attention=True, attn_dp_size=dp,
+                pp_size=1, attn_cp_size=1, dcp_size=1, model_path="test",
+                trust_remote_code=False, revision=None, disaggregation_mode="decode",
+                enable_lora=False, kv_cache_dtype="fp8_e4m3", dtype="bfloat16",
+                disable_prefill_cuda_graph=True, speculative_draft_model_path=None,
+                speculative_draft_attention_backend=None, speculative_num_steps=1,
+                speculative_eagle_topk=1, speculative_num_draft_tokens=7,
+            )
             modules = {}
             for name, attrs in {
                 "sglang.srt.arg_groups.overrides": dict(resolving_view=lambda args: args),
-                "sglang.srt.utils.hf_transformers_utils": dict(get_config=lambda *args, **kw: None),
-                "sglang.srt.environ": dict(envs=NS(SGLANG_SCHEDULER_SKIP_ALL_GATHER=NS(get=lambda: skip))),
+                "sglang.srt.utils.hf_transformers_utils": dict(
+                    get_config=lambda *args, **kw: NS(architectures=["HYV4VLForConditionalGeneration"])),
+                "hcu_sglang.models.hyv4_dp": dict(validate_profile=lambda *args, **kw: None),
+                "sglang.srt.environ": dict(envs=NS(
+                    SGLANG_SCHEDULER_SKIP_ALL_GATHER=NS(get=lambda: skip))),
             }.items():
                 mod = types.ModuleType(name)
                 mod.__dict__.update(attrs)
                 modules[name] = mod
-            fn = extract("hcu_sglang/speculative_dfly/__init__.py", "DFlyAlgorithm", "handle_server_args", {})
+            fn = extract("hcu_sglang/speculative_dfly/__init__.py",
+                         "DFlyAlgorithm", "handle_server_args", {})
             with patch.dict(sys.modules, modules):
-                with self.assertRaisesRegex(ValueError, message):
+                if dp == 1:
+                    with self.assertRaisesRegex(ValueError, "attention DP8"):
+                        fn(object(), cfg)
+                else:
                     fn(object(), cfg)
+                    self.assertFalse(cfg.enable_mixed_chunk)
 
     def test_native_switch_controls_formal_and_flash_graph(self):
         cfg = NS(max_running_requests=16, attn_dp_size=8, tp_size=8, ep_size=8,

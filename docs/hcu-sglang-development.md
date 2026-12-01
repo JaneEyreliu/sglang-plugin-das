@@ -5461,3 +5461,9 @@ DSA indexer使用已有紧凑owned/draft指针表和token到index-page映射，�
 提交整理时撤去重复的FP8参数准入和真实导入测试，保留HiCache四项、PD调度一项、fused索引一项及首轮长度断言。精简后的DP/Graph测试16项中15项通过、1项GPU opt-in跳过；运行时代码未改动，完整模型精度与此前原生GPU检查仍对应同一实现。
 
 逐题结果、独立评分、角色配置、源码快照及D日志保存在仓库外的本轮验证证据目录（router-smoke、router-gsm8k和decode）。本轮证明上述部署组合的真实PD精度、约5K输入与缓存复用以及Graph实际命中；未验证256K请求、HY4-Flash完整DFLY精度或LightOp稳定端到端收益，不外推这些结论。
+
+## DFLY skip-all-gather Graph 投票同步（2026-12-01）
+
+在 DFLY、跨 DP、启用 Graph 且跳过 scheduler all-gather 时，额外对 CPU int32 的 decode/draft 两项 Graph 标记做 MIN 归约。任一 DP 正在 seed 即全局回退 eager；其他算法、单 DP、Graph 关闭及未跳过 all-gather 保持原路径。同时移除 DFLY 配置中 skip-all-gather=1 的拒绝条件，DP8 限制保留。
+
+CPU 回归覆盖远端与本地 veto、非目标模式回退和 DP8/skip 配置。历史 S4 FP8 KV、8 DP BS4 trace 已捕获各 rank 的 hipGraphLaunch；本次整理提交不重启模型，不将历史结果写成本次 GPU 复验。

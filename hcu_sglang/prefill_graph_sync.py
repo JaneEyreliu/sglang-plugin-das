@@ -1045,6 +1045,27 @@ def _update_gather_batch(
     )
 
 
+def synchronize_dfly_graph_votes(
+    *, skip_all_gather, num_dp_ranks, disable_cuda_graph,
+    can_run_decode_cuda_graph, can_run_draft_cuda_graph, cpu_group,
+):
+    from sglang.srt.runtime_context import get_spec
+
+    if (
+        not skip_all_gather or num_dp_ranks == 1 or disable_cuda_graph
+        or get_spec().speculative_algorithm != "DFLY"
+    ):
+        return can_run_decode_cuda_graph, can_run_draft_cuda_graph
+    votes = N.torch.tensor(
+        [int(can_run_decode_cuda_graph), int(can_run_draft_cuda_graph)],
+        dtype=N.torch.int32, device="cpu",
+    )
+    N.torch.distributed.all_reduce(
+        votes, op=N.torch.distributed.ReduceOp.MIN, group=cpu_group,
+    )
+    return bool(votes[0]), bool(votes[1])
+
+
 def prepare_mlp_sync_batch_raw(
     local_batch: ScheduleBatch,
     model_runner: ModelRunner,
@@ -1173,6 +1194,13 @@ def prepare_mlp_sync_batch_raw(
             local_forward_mode=local_forward_mode,
         )
     skip_all_gather = N.should_skip_scheduler_all_gather(num_dp_ranks)
+    can_run_decode_cuda_graph, can_run_draft_cuda_graph = synchronize_dfly_graph_votes(
+        skip_all_gather=skip_all_gather, num_dp_ranks=num_dp_ranks,
+        disable_cuda_graph=disable_cuda_graph,
+        can_run_decode_cuda_graph=can_run_decode_cuda_graph,
+        can_run_draft_cuda_graph=can_run_draft_cuda_graph,
+        cpu_group=tp_group.cpu_group,
+    )
 
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,

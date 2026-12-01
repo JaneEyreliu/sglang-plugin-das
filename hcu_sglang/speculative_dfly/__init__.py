@@ -28,11 +28,8 @@ class DFlyAlgorithm(CustomSpecAlgo):
 
         cfg = resolving_view(server_args)
         if not cfg.disable_cuda_graph:
-            from sglang.srt.environ import envs
             if cfg.attn_dp_size != 8:
                 raise ValueError("DFLY graph requires HY4 formal attention DP8")
-            if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
-                raise ValueError("DFLY graph requires SGLANG_SCHEDULER_SKIP_ALL_GATHER=0")
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
             raise ValueError("DFLY requires PP=CP=DCP=1")
         hf = None
