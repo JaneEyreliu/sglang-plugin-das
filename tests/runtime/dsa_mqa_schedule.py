@@ -46,5 +46,76 @@ class MQAScheduleTests(unittest.TestCase):
         self.assertIs(metadata.paged_mqa_schedule_metadata, new)
 
 
+    def test_ragged_chunks_release_logits_before_next_allocation(self):
+        from contextlib import nullcontext
+        import weakref
+
+        q = torch.zeros(6, 1, 128)
+        q[:, 0, 0] = torch.arange(6)
+
+        class Queries:
+            shape = q.shape
+            device = torch.device("cuda:0")
+            dtype = q.dtype
+
+            def __getitem__(self, item):
+                return q[item]
+
+        pool = SimpleNamespace(
+            index_page_size=64,
+            get_index_k_scale_buffer=lambda *args: (
+                torch.zeros(16, 1, 128, dtype=torch.uint8), torch.ones(16)
+            ),
+        )
+        lengths = torch.tensor([16], dtype=torch.int32)
+        metadata = SimpleNamespace(
+            get_page_table_64=lambda: torch.zeros(1, 1, dtype=torch.int32),
+            get_indexer_kvcache_range=lambda: (
+                torch.zeros(6, dtype=torch.int32), torch.arange(11, 17, dtype=torch.int32)
+            ),
+            get_indexer_seq_len_cpu=lambda: lengths,
+            get_indexer_seq_len=lambda: lengths,
+            get_seqlens_expanded=lambda: torch.arange(11, 17, dtype=torch.int32),
+            get_token_to_batch_idx=lambda: torch.zeros(6, dtype=torch.int32),
+            attn_metadata=SimpleNamespace(topk_indices_offset=torch.zeros(6, dtype=torch.int32)),
+            topk_transform=lambda logits, k, **kwargs: logits.topk(k, dim=-1).indices,
+        )
+        owner = SimpleNamespace(
+            index_topk=1,
+            _get_index_k_read_page_table=lambda pool, layer, table: table,
+            _use_hcu_bf16_indexer_compute=lambda pool: False,
+            _use_hcu_int8_index_cache=lambda pool: False,
+            _legacy_mqa_logits_chunk_decision=lambda *args: (True, 2 * 16 * 4),
+            _with_real_sm_count=nullcontext,
+            _mask_init_and_local_tokens=lambda *args: None,
+        )
+        batch = SimpleNamespace(seq_lens_cpu=lengths, extend_seq_lens_cpu=torch.tensor([6]))
+        allocations = []
+        rows = []
+
+        def score(query, *args, **kwargs):
+            self.assertTrue(all(ref() is None for ref in allocations),
+                            "previous logits chunk remains live at the next allocation")
+            logits = -(query[:, 0, :1] - torch.arange(16)).abs()
+            allocations.append(weakref.ref(logits))
+            rows.append(query.shape[0])
+            return logits
+
+        envs = SimpleNamespace(SGLANG_DSA_MQA_SPLIT_BY_SEQ=SimpleNamespace(get=lambda: False))
+        mode = SimpleNamespace(is_extend_without_speculative=lambda: True)
+        with patch.object(I, "get_token_to_kv_pool", return_value=pool), \
+             patch.object(I, "effective_forward_mode", return_value=mode), \
+             patch.object(I, "_is_hcu", True), patch.object(I, "_is_hip", True), \
+             patch.object(I, "_is_fp8_fnuz", False), patch.object(I, "envs", envs), \
+             patch.object(I, "_hcu_mqa_logits", side_effect=score):
+            actual = I.Indexer._get_topk_ragged(
+                owner, False, batch, 0, Queries(), torch.ones(6, 1, 1), metadata,
+                topk_result=torch.full((6, 1), -1, dtype=torch.int32),
+            )
+        self.assertEqual(rows, [2, 2, 2])
+        torch.testing.assert_close(actual[:, 0], torch.arange(6, dtype=torch.int32))
+        self.assertTrue(all(ref() is None for ref in allocations))
+
+
 if __name__ == "__main__":
     unittest.main()

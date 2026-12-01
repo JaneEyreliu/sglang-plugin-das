@@ -5717,3 +5717,7 @@ SwiGLU 算子优化。新增 `speculative_dfly/simulated_acceptance.py`，在 wo
 回归入口为 tests/test_hyv4_dfly_sampling.py（联合分布反例、全词表、temperature/min-p、逐请求 k、greedy tie 和变输入 Graph）、tests/test_hyv4_dp_dfly.py 的非贪心准入/同步检查，以及 tests/test_hyv4_dfly.py 的请求检查。HCU 对拍与变输入 Graph 为 15 passed / 1 skipped，CPU 组合桥接/采样/既有 DP Graph 为 45 passed / 10 skipped，另有 10 个 subtests 通过。完整启动中独立 Missing 占位对象绕过 identity 匹配的问题已增加反例并修复；S3 原生 verifier 最终复核运行 8192 次采样，被过滤 token 未被采样，最大概率绝对误差约 0.00874（阈值 0.018）；专项 HCU 检查包含变输入 Graph。
 
 本次在指定 S3 容器完成组件复核；完整 PD 非贪心模型请求、数据集精度、吞吐和多 rank 随机一致性仍需模型验证确认。此前 greedy PD 的 193/200 不作为本轮采样结果。原目录另有 indexer 临时 logits 释放修复，交付时独立标注覆盖，不混入本次采样的来源声明。
+
+## DSA 分块 logits 生命周期修复（2026-12-01）
+
+每个 ragged logits 分块完成 top-k 并写入输出后，无条件释放 logits_chunk；此前仅在 align_mqa_requests 为真时释放。tests/runtime/dsa_mqa_schedule.py 增加弱引用回归，断言上一块 logits 在下一块分配前已释放，并检查三块输出结果。S3 该套件 5 项通过；旧实现负例在同一生命周期断言失败。用户在 bench 运行期间反馈已包含此修改、未出现 OOM；本提交不声明测得显存峰值降幅或吞吐收益。
