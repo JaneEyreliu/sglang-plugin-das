@@ -431,6 +431,9 @@ class ScheduleBatch(_NativeScheduleBatch):
 
         # Allocate memory (DSV4-NPU c{4,128}_state alloc lens are computed inside
         # the allocator, triggered from mem_cache/common.py.)
+        if self.seq_lens_cpu is None:
+            self.seq_lens_cpu = self.seq_lens.to(device="cpu")
+
         self.out_cache_loc = SB.alloc_for_decode(self, token_per_req=1)
 
         for req in self.reqs:

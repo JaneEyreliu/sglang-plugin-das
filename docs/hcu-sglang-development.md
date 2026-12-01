@@ -5474,3 +5474,10 @@ CPU 回归覆盖远端与本地 veto、非目标模式回退和 DP8/skip 配置�
 用单个 Triton kernel 完成逻辑索引掩码、page table 查询和输出写入，替代 PyTorch masked_fill/gather/copy 链路。负索引与超出 page table 的索引输出 -1，保留输入索引及表的行列 stride，输出仅写有效查询行。该改动用于此前 S4 eager seed 的 gather VMFault；异常的完整底层触发机制仍未确认。
 
 本次 CPU 回归验证调用方的 launch grid、stride、mask 和有效输出行；此前 GPU 8 组数值对照及完整 Graph trace 属于历史证据，不作为本次 GPU 重跑。该融合与 MLP 激活量化优化分开提交。
+
+
+## decode 缺失 CPU 序列长度的恢复候选（2026-12-01）
+
+S4 fake-prefill 在首个请求完成、批次切回普通 decode 后，seq_lens_cpu 为 None，调用 alloc_for_decode 发生 TypeError。普通 decode 分配前仅在 CPU 长度缺失时，从当前 GPU seq_lens 同步恢复；已有 CPU 长度沿用，spec_info 非空的推测准备仍由原逻辑负责。
+
+CPU 测试覆盖普通/推测状态被清空、已有长度、KV 分配参数和后续长度增量，以及已有推测状态的提前返回。本次没有完整服务复验；后续启动曾因资源占用 OOM/退出，恢复代码保持待 GPU 复验的候选状态，不宣称已解决整模型 Prof 导出。
