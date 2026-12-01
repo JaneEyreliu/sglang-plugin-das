@@ -5440,3 +5440,24 @@ current_dsa target_verify 分支将统一查询长度的 host-list torch.tensor 
 当前运行 SGLang 的 DFlashDraftInputV2 定义在 dflash_info_v2，而非 dflash_info。修复 local_decode_graph_vote 的实际导入路径，并调整 GraphPhaseTests 模拟模块与运行环境一致。此前模拟模块错误地提供了旧路径，未覆盖真实导入失败。原 FP8 BS4 trace 显式关闭 Graph；后续 Graph 尝试因外部终止或模型加载 OOM 未到 replay，不构成 GPU Graph 验证。此次只执行针对性 CPU 投票回归与语法检查，GPU capture/replay 尚未验证。
 
 同批保留此前验证过的 PD FP8 KV 入口放行与 eager VERIFY 元数据去重。后者在无 decode graph runner 时由 EagerRunner 最终规划，Graph 分支沿用 prepare_for_verify；补充 CPU 成功/异常恢复回归。真实运行环境已确认旧模块无 DFlashDraftInputV2、新模块存在，并以真实类验证四种 Graph 投票场景。FP8 eager BS4 的8-rank Prof 已完成；FP8 Graph GPU 复验仍受共享节点显存占用阻塞。
+
+
+### HY4 真实 PD FP8 KV 与 DFLY 调度适配（2026-12-01，验证完成）
+
+以9157e3b为修复基线，最终代码提交为6495a7b（HiCache备份）和6688961（DFLY PD调度与索引），均已推送feat/hy4。使用用户部署脚本：P为CP8/EP8、HiCache page_first和FP8 KV；D为DP8/EP8、DeepEP low_latency、DFLY block7及FP8 KV。Decode Graph使用原生开关，首轮seed仍为eager，后续保留全局Graph投票。部署脚本已移除无效的DFLY Graph专用环境变量。
+
+DFLY top-k捕获按backend.prepare_mtp_seed_indices处理fused结果：PAGED结果已是物理slot，RAGGED结果是拼接逻辑位置，避免重复按请求页表映射。修复前decode/verify/extend索引反例均越界；修复后专项及真实短请求通过。当前基线已包含PD E4M3准入和DFlashDraftInputV2正确模块导入。
+
+HCU分层page_first的默认单层JIT不支持528/656字节packed行，未显式禁用且staged可用时自动复用既有staged写回。78层按CP8分配时host预留10槽，末尾rank只拥有9层；指针表按_host_layer_index填充，保留padding及target_layer_num之后的draft槽位，padding引用有效owned buffer，不额外分配GPU缓存。显式关闭开关仍保留原语义。
+
+DSA indexer使用已有紧凑owned/draft指针表和token到index-page映射，通过transfer_kv_all_layer_mla_lf_pf写回。该接口实际由adapter的hcu_adapter.kernels.kvcacheio_triton.copy_rows执行Triton字节拷贝。controller的staged写回保留CPU host索引，因此调用前将两组页索引统一到device_pool.device。GPU回归覆盖CPU host/GPU device索引、8448字节页、非连续owned层、共享top-k占位层跳过、draft、页重排和既有H2D读回。4项HiCache检查通过，未新增拷贝kernel。
+
+真实PD长输入和复用检查曾完成10/10正确回答及正常停止，随后GSM8K并发16暴露新prebuilt与已有DFLY批次合并丢失spec_info、CPU长度为None的问题。DFLY现在先独立执行新请求的seed，将其保留到状态就绪后再合入running batch；已有请求保留relay索引和草稿状态。首轮plain decode已包含本轮KV长度，发布时不再额外加1。回归使用真实ScheduleBatch合并/准备方法，在修复前复现相同TypeError，并覆盖修复后的状态、行顺序和下一轮合并。合并9157e3b后30项FP8/DP/DFLY/Graph/调度检查通过；HiCache源码未再改动。
+
+2026-12-01使用原run_hy4_decode.sh s4参数完成最终真实PD复验，经指定router.sh自动路由，未手工注入bootstrap字段。10项短请求、并发、约5K长输入及重复长输入缓存复用检查全部正确且正常停止，耗时28.85秒。GSM8K前200题、并发16、temperature=0、max_tokens=4096，得分193/200（96.5%），200题均正常停止，无无效答案；耗时167.03秒，输出47762 tokens。独立解析boxed答案复核同为193/200，评分判定无分歧；数据集SHA256为3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14。此前中断的16题结果仅作为失败排障记录。
+
+最终D日志记录205条cuda graph: True，且有实际DFLY接受统计；本轮未记录OutOfMemoryError、Scheduler hit an exception、HSA_STATUS_ERROR或VMFault。一次此前启动在权重加载expert_data.copy_阶段OOM，发生在KV池分配和Graph捕获之前；当时GPU无空闲而当前PyTorch分配约71.31 GiB，剩余显存占用来源未获完整证据确认。清理获准停止的并发HY4 fake测试后，原参数重试通过，不将OOM归因为mem-fraction-static或Graph。
+
+提交整理时撤去重复的FP8参数准入和真实导入测试，保留HiCache四项、PD调度一项、fused索引一项及首轮长度断言。精简后的DP/Graph测试16项中15项通过、1项GPU opt-in跳过；运行时代码未改动，完整模型精度与此前原生GPU检查仍对应同一实现。
+
+逐题结果、独立评分、角色配置、源码快照及D日志保存在仓库外的本轮验证证据目录（router-smoke、router-gsm8k和decode）。本轮证明上述部署组合的真实PD精度、约5K输入与缓存复用以及Graph实际命中；未验证256K请求、HY4-Flash完整DFLY精度或LightOp稳定端到端收益，不外推这些结论。
