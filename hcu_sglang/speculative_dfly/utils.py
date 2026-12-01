@@ -124,10 +124,30 @@ class DFlyLogicalTopkCapture:
             selected = indices
         else:
             return
-        valid = selected >= 0
         if getattr(backend, "use_fused_topk", False):
             physical = backend.prepare_mtp_seed_indices(selected, mode)
-        else:
-            table = metadata.page_table_1[:selected.shape[0]]
-            physical = table.gather(1, selected.masked_fill(~valid, 0).long())
-        self.output[:selected.shape[0]].copy_(physical.masked_fill(~valid, -1))
+            self.output[:selected.shape[0]].copy_(physical.masked_fill(selected < 0, -1))
+            return
+        table = metadata.page_table_1[:selected.shape[0]]
+        _capture_physical_topk_kernel[(selected.shape[0], triton.cdiv(selected.shape[1], 256))](
+            selected, table, self.output,
+            selected.stride(0), selected.stride(1),
+            table.stride(0), table.stride(1), self.output.stride(0),
+            NUM_COLS=selected.shape[1], TABLE_COLS=table.shape[1], BLOCK=256,
+        )
+
+
+@triton.jit
+def _capture_physical_topk_kernel(
+    indices, table, output, index_row_stride, index_col_stride,
+    table_row_stride, table_col_stride, output_row_stride,
+    NUM_COLS: tl.constexpr, TABLE_COLS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    logical = tl.load(indices + row * index_row_stride + col * index_col_stride,
+                      mask=col < NUM_COLS, other=-1)
+    valid = (col < NUM_COLS) & (logical >= 0) & (logical < TABLE_COLS)
+    physical = tl.load(table + row * table_row_stride + logical * table_col_stride,
+                       mask=valid, other=-1)
+    tl.store(output + row * output_row_stride + col, physical, mask=col < NUM_COLS)

@@ -5467,3 +5467,10 @@ DSA indexer使用已有紧凑owned/draft指针表和token到index-page映射，�
 在 DFLY、跨 DP、启用 Graph 且跳过 scheduler all-gather 时，额外对 CPU int32 的 decode/draft 两项 Graph 标记做 MIN 归约。任一 DP 正在 seed 即全局回退 eager；其他算法、单 DP、Graph 关闭及未跳过 all-gather 保持原路径。同时移除 DFLY 配置中 skip-all-gather=1 的拒绝条件，DP8 限制保留。
 
 CPU 回归覆盖远端与本地 veto、非目标模式回退和 DP8/skip 配置。历史 S4 FP8 KV、8 DP BS4 trace 已捕获各 rank 的 hipGraphLaunch；本次整理提交不重启模型，不将历史结果写成本次 GPU 复验。
+
+
+## DFLY 逻辑 TopK 到物理索引的融合转换（2026-12-01）
+
+用单个 Triton kernel 完成逻辑索引掩码、page table 查询和输出写入，替代 PyTorch masked_fill/gather/copy 链路。负索引与超出 page table 的索引输出 -1，保留输入索引及表的行列 stride，输出仅写有效查询行。该改动用于此前 S4 eager seed 的 gather VMFault；异常的完整底层触发机制仍未确认。
+
+本次 CPU 回归验证调用方的 launch grid、stride、mask 和有效输出行；此前 GPU 8 组数值对照及完整 Graph trace 属于历史证据，不作为本次 GPU 重跑。该融合与 MLP 激活量化优化分开提交。

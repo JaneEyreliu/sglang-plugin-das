@@ -64,7 +64,26 @@ class DFlyDPTests(unittest.TestCase):
         module = types.ModuleType("sglang.srt.model_executor.forward_context")
         module.get_attn_backend = lambda: SimpleNamespace(forward_metadata=SimpleNamespace(page_table_1=table))
         with patch.dict(sys.modules, {module.__name__: module}):
-            extract("hcu_sglang/speculative_dfly/utils.py", "DFlyLogicalTopkCapture", "record", dict(torch=torch))(SimpleNamespace(output=output), 1, ids, batch)
+            launches = []
+            class Kernel:
+                def __getitem__(self, grid):
+                    launches.append(grid)
+                    def launch(indices, pages, dest, *strides, **kwargs):
+                        self_outer.assertEqual(strides, (
+                            indices.stride(0), indices.stride(1), pages.stride(0),
+                            pages.stride(1), dest.stride(0)))
+                        self_outer.assertEqual(kwargs, dict(
+                            NUM_COLS=3, TABLE_COLS=2, BLOCK=256))
+                        valid = (indices >= 0) & (indices < pages.shape[1])
+                        safe = indices.clamp(0, pages.shape[1] - 1).long()
+                        dest[:indices.shape[0]].copy_(pages.gather(1, safe).masked_fill(~valid, -1))
+                    return launch
+            self_outer = self
+            scope = dict(torch=torch, triton=SimpleNamespace(cdiv=lambda a, b: (a+b-1)//b),
+                         _capture_physical_topk_kernel=Kernel())
+            extract("hcu_sglang/speculative_dfly/utils.py", "DFlyLogicalTopkCapture",
+                    "record", scope)(SimpleNamespace(output=output), 1, ids, batch)
+            self.assertEqual(launches, [(2, 1)])
         self.assertEqual(output[:2].tolist(), [[21, 20, -1], [70, -1, -1]])
 
     def test_fused_capture_uses_native_seed_representation(self):
