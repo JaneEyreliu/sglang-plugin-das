@@ -332,6 +332,33 @@ def _moe_resolution(server_args, previous):
     return handle_a2a_moe(result, server_args)
 
 
+def _mega_moe_resolution(server_args, previous):
+    if not is_hcu():
+        return previous(server_args)
+
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() != "megamoe":
+        return previous(server_args)
+
+    from sglang.srt.arg_groups.mega_moe_hook import handle_moe_runner_backend_alias
+
+    handle_moe_runner_backend_alias(server_args)
+    view = _resolving_view(server_args)
+    if view.moe_a2a_backend != "megamoe":
+        return previous(server_args)
+    if view.enable_two_batch_overlap or view.enable_single_batch_overlap:
+        raise ValueError(
+            "--moe-a2a-backend megamoe has no two-batch / single-batch overlap "
+            "decomposition; disable --enable-two-batch-overlap and "
+            "--enable-single-batch-overlap."
+        )
+    logger.info(
+        "HCU megamoe: using the standalone HCU runtime platform compatibility."
+    )
+    return None
+
+
 def register() -> None:
     """Use official named resolution seams instead of removed ServerArgs methods."""
     global _RESOLUTION_REGISTERED
@@ -358,6 +385,7 @@ def register() -> None:
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
+            ("handle_mega_moe", _mega_moe_resolution),
         ):
             register_resolution_hook(name)(wrapper)
         register_model_override_predicate(lambda _architecture: True)(_hcu_model_defaults)

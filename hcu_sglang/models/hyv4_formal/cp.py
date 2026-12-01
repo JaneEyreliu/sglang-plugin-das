@@ -4,11 +4,21 @@ _registered = False
 
 
 def validate_profile(cfg):
+    moe_backend_ok = cfg.moe_a2a_backend == "deepep"
+    if cfg.moe_a2a_backend == "megamoe":
+        from hcu_sglang.utils.detection import is_hcu
+        from sglang.srt.environ import envs
+
+        moe_backend_ok = (
+            is_hcu()
+            and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "megamoe"
+            and cfg.quantization == "slimquant_w4a8_marlin"
+        )
     if not (
         cfg.cp_strategy == "interleave"
         and cfg.tp_size == cfg.attn_cp_size == cfg.ep_size == 8
         and cfg.moe_dense_tp_size == 1
-        and cfg.moe_a2a_backend == "deepep"
+        and moe_backend_ok
         and cfg.attn_dp_size == cfg.dp_size == cfg.pp_size == cfg.dcp_size == 1
         and cfg.speculative_algorithm is None
         # A PD prefill keeps this same CP profile: every CP rank materializes
@@ -16,7 +26,11 @@ def validate_profile(cfg):
         # CP-replicated KV to the decode ranks. PD decode never enables CP.
         and cfg.disaggregation_mode in ("null", "prefill")
     ):
-        raise ValueError("HY4 formal prefill CP requires interleave TP8/CP8/EP8, DeepEP, dense TP1, without MTP, DP, PP, DCP or cache sharding; PD is supported as prefill only")
+        raise ValueError(
+            "HY4 formal prefill CP requires interleave TP8/CP8/EP8, DeepEP or "
+            "HCU W4A8 MegaMoE (SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe), dense TP1, "
+            "without MTP, DP, PP, DCP or cache sharding; PD is supported as prefill only"
+        )
 
 
 def shard_position_ids(original, self, positions, forward_batch):

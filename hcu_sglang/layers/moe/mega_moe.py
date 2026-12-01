@@ -804,6 +804,7 @@ def run_mega_routed_experts(
                 topk_weights,
                 experts,
                 buf,
+                dispatch_num_tokens=dispatch_num_tokens,
                 activation_clamp=activation_clamp,
             )
             if routed_scaling_factor != 1.0:
@@ -1052,7 +1053,14 @@ def _run_standalone_hcu_w8a8_mega_moe(
 
 
 def _run_standalone_hcu_w4a8_mega_moe(
-    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    experts,
+    buf,
+    *,
+    dispatch_num_tokens: int,
+    activation_clamp=None,
 ):
     from lightop.quant import per_token_quant_int8
     from megamoe.w4a8 import w4a8_mega_moe
@@ -1073,6 +1081,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
         buf,
         activation_clamp=activation_clamp,
         combine_group_map=getattr(experts, "mega_w4a8_combine_groups", None),
+        capacity_num_tokens=max(1, dispatch_num_tokens),
     )
     return y
 

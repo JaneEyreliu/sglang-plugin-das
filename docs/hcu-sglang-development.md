@@ -5642,3 +5642,44 @@ LightOP MQA planner 修复独立分支重新通过4项接线测试（CPU张量�
 组合专项33项中32项通过、1项GPU opt-in跳过；包含最新HY4调度/Graph/CPU长度回归、DSV4 JIT接线、MQA planner接线及W4A8检查，两个W4A8 GPU对拍最大绝对误差均为0。MQA planner独立GPU测试3项通过，覆盖eager及变输入Graph。adapter启动/兼容性120项通过、50项跳过，selector GPU测试176项通过、63项跳过；CPU算子固定随机种子0在基线和候选各38项通过，未修改测试阈值。
 
 plugin全套512项在最新基线和候选均为32 failures、21 errors、50 skips，失败/错误条目集合一致；adapter全套在基线和候选均因同四个环境相关收集错误中断，不能记全套通过。原始输出、源码及提交映射保存在仓库外的upstream_sync_20261201验证目录。本轮没有重启模型或复跑完整PD GSM8K，之前193/200结果仍只对应原验证版本，不作为本次同步后的整模型验收。
+
+## 2026-12-01 HY4 formal CP8 W4A8 MegaMoE compatibility
+
+Prepared as an unapplied patch against plugin `393f9b5`, official SGLang
+`baa9befa38`, and adapter `4451637`. The reference W4A8 dispatch contract is
+the SGLang-DAS 0.5.18 implementation. The existing platform-only patch is
+superseded by this complete patch; do not apply both.
+
+The named `handle_mega_moe` resolution hook normalizes the runner alias before
+checking the backend. It replaces the CUDA SM90/SM100 platform guard only on
+HCU with `SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe`, preserves TBO/SBO rejection,
+and delegates other configurations to the current `previous` implementation.
+Formal HY4 CP validation additionally admits this runtime only with
+`slimquant_w4a8_marlin`; the existing TP8/CP8/EP8, dense TP1, no-MTP and
+prefill-only PD constraints remain intact. DeepEP behavior is unchanged.
+
+The W4A8 consumer now receives `capacity_num_tokens=max(1, dispatch_num_tokens)`.
+CP uses its padded local row count; other layouts retain the peer-maximum
+dispatch bound computed by the existing caller. The positive floor permits
+empty ranks to participate. Buffer allocation retains the configured cap;
+this change only narrows the per-forward scan. Eager execution and offline
+expert placement retain the existing weight-builder requirements.
+
+The nine tests in `tests/test_hy4_megamoe_compat.py` cover the actual named-hook
+dispatcher, real environment descriptors, formal CP validation, fallback
+delegation, and the actual routed-forward-to-W4A8 call chain. Hardware
+detection, tensor allocation, quantization and kernels are test fixtures.
+These are CPU control-flow and argument-contract results, not GPU numerical
+or collective validation. The same regressions on the original source reproduce
+the platform and formal-CP errors and the missing W4A8 capacity argument.
+Run them with the pinned source available:
+
+```bash
+SGLANG_SOURCE_ROOT="${OFFICIAL_SGLANG_ROOT}/python" \
+python3 -m unittest discover -s tests -p test_hy4_megamoe_compat.py -v
+```
+
+The patch is delivered without applying it to the running source tree.
+Full `ServerArgs.resolve_once`, strict plugin loading, GPU execution,
+Graph, service readiness, accuracy, TTFT and throughput are not run for this
+delivery, as requested. Existing service/benchmark evidence is not reused.
