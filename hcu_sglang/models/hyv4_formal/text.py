@@ -53,6 +53,12 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV2MoE,
 )
 from hcu_sglang.models import hyv4_dp as dp_runtime
+from hcu_sglang.models.hyv4_ihc_tilelang import (
+    try_tilelang_ihc_head,
+    try_tilelang_ihc_post,
+    try_tilelang_ihc_pre,
+)
+from sglang.srt.environ import envs
 from hcu_sglang.models.hyv4_formal.layersplit import prepare_layer_split_forward
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import BumpAllocator, get_device_capability, is_cuda
@@ -216,6 +222,25 @@ class HYV4HCPreLayer(nn.Module):
         rms_weight: torch.Tensor | None = None,
         rms_eps: float = 0.0,
     ):
+        result = try_tilelang_ihc_pre(
+            hidden_states,
+            self.hc_fn.weight,
+            self.hc_scale,
+            self.hc_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.magnitude,
+        )
+        if result is not None:
+            reduced, post = result
+            if rms_weight is not None:
+                value = reduced.float()
+                reduced = (
+                    value
+                    * torch.rsqrt(value.square().mean(-1, keepdim=True) + rms_eps)
+                    * rms_weight.float()
+                ).to(reduced.dtype)
+            return reduced, post
         if hidden_states.is_cuda and not self._fused_ihc_pre_disabled:
             try:
                 from hcu_adapter.hy4_flash_ops.hy4_ihc import fused_hy4_ihc_pre
@@ -317,6 +342,9 @@ class HYV4HCLayer(nn.Module):
         return reduced, post, hidden_states
 
     def post(self, output, residual, post):
+        result = try_tilelang_ihc_post(output, residual, post)
+        if result is not None:
+            return result
         if output.is_cuda and not self._fused_ihc_post_disabled:
             try:
                 from hcu_adapter.hy4_flash_ops.hy4_ihc import fused_hy4_ihc_post
@@ -337,6 +365,7 @@ class HYV4HCLayer(nn.Module):
     def post_pre(self, output, residual, post, next_layer, norm):
         if (
             output.is_cuda
+            and not envs.SGLANG_OPT_HY4_IHC_TILELANG.get()
             and not self._fused_ihc_post_pre_disabled
             and _hpc_ihc_available(
                 "fuse_ihc_post_pre", self.hc_mult, self.hidden_size, output.shape[0]
@@ -395,6 +424,16 @@ class HYV4HCHeadLayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor, norm: RMSNorm | None = None):
         if hidden_states.shape[0] == 0:
             return hidden_states[:, 0].contiguous()
+        result = try_tilelang_ihc_head(
+            hidden_states,
+            self.hc_head_fn.weight,
+            self.hc_head_scale,
+            self.hc_head_base,
+            self.config.rms_norm_eps,
+            self.config.hc_eps,
+        )
+        if result is not None:
+            return result if norm is None else norm(result)
         if (
             hidden_states.is_cuda
             and not self._fused_ihc_head_disabled

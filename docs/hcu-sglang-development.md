@@ -5808,3 +5808,60 @@ S3 后续组件复核已完成：tests/test_hyv4_hicache_fp8.py 的回归包含�
 
 S5 后续组件验证：8 项回归通过；layer_first/page_first × 8 个 CP 层归属范围共 16 组真实拷贝逐字节一致，packed draft 和正式 Hook 入口通过，两仓 L0 通过。此为单卡模拟 CP 归属，未验证真实 8 rank collective、完整 PD 模型、GSM8K 或端到端性能。验证脚本和原始证据保存在部署目录的 logs，源码哈希随独立验证记录保存。运行时未追加同步或其他实验降级。
 >>>>>>> 3281896e5b82365d6fb6f71a57242565b81ec0e4
+
+## 2026-12-02 Formal HY4 BoltOps TileLang IHC dispatch
+
+This IHC-only change targets the user-designated checkout at baseline
+`3281896e5b82365d6fb6f71a57242565b81ec0e4`. The implementation reference is
+`feat/hy4_dcp_adapt` at `50a43664a772a5d0f0cbc22111a55f22bd11ecdb`.
+No compact-plan, prefetch or other LayerSplit changes are moved with it.
+
+The formal model reuses the existing `hyv4_ihc_tilelang` pre/post/head helpers
+when `SGLANG_OPT_HY4_IHC_TILELANG=1`. Lazy BoltOps loading, shape/dtype guards
+and vendor error propagation remain in those helpers. Disabled or unsupported
+paths retain the adapter/eager baseline. Optional RMSNorm is applied once to
+the BF16 pre/head result. Enabled post-pre follows the separate post/pre
+sequence instead of the HPC fused post-pre entry. Adapter kernels and upstream
+SGLang sources are unchanged.
+
+All eight targeted CPU tests pass in this checkout. They retain the actual
+formal class constructors/methods and cover dispatch, coefficients, fallback,
+norm placement, empty head, post-pre with HPC available, and vendor errors.
+Vendor math and linear allocation are CPU fixtures in that lane.
+
+The real GPU lane imports the actual formal classes from this checkout, using
+BW1101 physical device 7, torch 2.13.0 / HIP 7.2.26365, `hc_mult=4`,
+`hidden_size=6144`, BF16 residual and FP32 coefficients. Warmed CUDA-event
+medians are five samples of twenty calls:
+
+| Local tokens | Baseline pre | TileLang pre | Speedup | Baseline post | TileLang post |
+|---|---:|---:|---:|---:|---:|
+| 2528 | 1.0545 ms | 0.2076 ms | 5.079x | 0.1755 ms | 0.1732 ms |
+| 4072 | 1.6909 ms | 0.3318 ms | 5.096x | 0.2787 ms | 0.2742 ms |
+
+Pre/post/head outputs, optional norm and the post-pre consumer match direct
+calls to installed BoltOps bit-for-bit. The enabled profile contains
+`ihc_gemm_sqrsum_splitk_stage_0_kernel`, `ihc_pre_epilogue_kernel` and
+`ihc_post_wo_shmem_kernel`; no `_hy4_ihc_pre_stage*` appears. The disabled
+profile contains the adapter Triton kernels. Peak PyTorch reserved memory is
+882900992 bytes under a 1.25 GiB limit. No serving process is started or
+restarted; these numbers are operator A/B results, not model-level throughput,
+accuracy or CUDA Graph acceptance.
+
+```bash
+HIP_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= python3 tests/test_hyv4_formal_ihc.py -v
+SGLANG_ENABLE_JIT_DEEPGEMM=0 HIP_VISIBLE_DEVICES=<allocated-device> \
+python3 tests/runtime/hyv4_formal_ihc_gpu.py --output artifacts/ihc_tilelang_check
+```
+
+Original files are backed up beside the source with full filename plus `.bak`
+(and a timestamp if that name already exists). The earlier wrong-checkout
+commit is reverted, its tracked tree is identical to its original parent,
+and its generated backup/test artifacts are archived under this task's ignored
+output directory. Repository checks for this checkout are recorded below.
+
+Current-checkout full discovery runs 543 tests, with 32 failures and 28 errors;
+the pre-change copy runs 535 tests and has the identical 60 failure/error node
+identities. No new failure/error node is introduced. All eight IHC CPU cases
+and the real GPU A/B pass. Full-service accuracy/throughput, CUDA Graph and
+browser rendering remain untested; the offline guide is rebuilt and checked.
