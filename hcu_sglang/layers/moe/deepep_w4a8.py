@@ -3,6 +3,7 @@
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.token_dispatcher.deepep import (
     DeepEPLLCombineInput,
     DeepEPNormalCombineInput,
@@ -89,6 +90,9 @@ def configure_hipc(layer, *, masked, contiguous):
     # Push through layer.dispatcher, not the inner: the TBO wrapper fans the
     # config out to every inner dispatcher (there are two when TBO is on).
     layer.dispatcher.set_quant_config(quant_config)
+    layer._hcu_w4a8_gate_fixed_config = (
+        masked and envs.SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG.get()
+    )
     layer._hcu_slimquant_w4a8_hipc = masked
     layer._hcu_slimquant_w4a8_contiguous_hipc = contiguous
 
@@ -122,6 +126,11 @@ def run_masked_moe_core(layer, dispatch):
         gateup,
         masked_m,
         expected_m,
+        **(
+            {"config": {"MODE": 1161, "PERSISTENT_MULTIPLIER": 7}}
+            if getattr(layer, "_hcu_w4a8_gate_fixed_config", False)
+            else {}
+        ),
     )
 
     widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)

@@ -55,6 +55,7 @@ def apply_qwen36_serve_defaults() -> None:
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),
     "SGLANG_HY4_FP8_V_UP_PROJ": (EnvBool, False),
     "SGLANG_HY4_INDEXER_BF16_HEAD_WEIGHTS": (EnvBool, False),

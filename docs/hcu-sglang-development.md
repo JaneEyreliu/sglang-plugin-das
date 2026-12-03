@@ -5865,3 +5865,10 @@ the pre-change copy runs 535 tests and has the identical 60 failure/error node
 identities. No new failure/error node is introduced. All eight IHC CPU cases
 and the real GPU A/B pass. Full-service accuracy/throughput, CUDA Graph and
 browser rendering remain untested; the offline guide is rebuilt and checked.
+
+
+## HY4 DeepGEMM Gate/Up 固定配置开关（2026-12-03）
+
+插件注册 `SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG`。默认关闭，masked W4A8 HIPC Gate/Up 调用省略 `config`，由 DeepGEMM 自动选参。D 端启动前设置 `export SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG=1` 后，层初始化读取开关，Gate/Up 传入 `MODE=1161` 和 `PERSISTENT_MULTIPLIER=7`。切换时重启 D 端，使新配置用于 Graph 捕获。
+
+本地模拟调用验证覆盖默认值、初始化读取、Gate/Up 开关和 Down 调用参数。真实 DCU 推理和 Graph 捕获待验证。
