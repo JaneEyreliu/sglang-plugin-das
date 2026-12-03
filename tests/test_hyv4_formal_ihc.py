@@ -65,6 +65,7 @@ class FormalIHCTests(unittest.TestCase):
             "logger": logging.getLogger(__name__),
             "envs": SimpleNamespace(SGLANG_OPT_HY4_IHC_TILELANG=self.flag),
             "_hpc_ihc_available": Mock(return_value=False),
+            "try_fused_boundary": Mock(return_value=None),
             "try_tilelang_ihc_pre": Mock(return_value=None),
             "try_tilelang_ihc_post": Mock(return_value=None),
             "try_tilelang_ihc_head": Mock(return_value=None),

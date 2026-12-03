@@ -5872,3 +5872,50 @@ browser rendering remain untested; the offline guide is rebuilt and checked.
 插件注册 `SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG`。默认关闭，masked W4A8 HIPC Gate/Up 调用省略 `config`，由 DeepGEMM 自动选参。D 端启动前设置 `export SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG=1` 后，层初始化读取开关，Gate/Up 传入 `MODE=1161` 和 `PERSISTENT_MULTIPLIER=7`。切换时重启 D 端，使新配置用于 Graph 捕获。
 
 本地模拟调用验证覆盖默认值、初始化读取、Gate/Up 开关和 Down 调用参数。真实 DCU 推理和 Graph 捕获待验证。
+
+
+## 2026-12-03 HY4 Decode iHC boundary and RMSNorm fusion
+
+The formal HY4 path adds typed integer `SGLANG_HY4_IHC_BOUNDARY_FUSION`,
+default `0`. Mode `1` fuses eligible same-layer pre/post boundaries with
+RMSNorm; mode `2` also defers an eligible nonterminal FFN post into the next
+attention pre. Start Decode with the value set before model construction:
+
+```bash
+export SGLANG_HY4_IHC_BOUNDARY_FUSION=2
+```
+
+The new `hyv4_formal/ihc_boundary.py` reuses the adapter's existing
+`hy4_ihc_post_pre_norm`. It accepts BF16, hidden size 6144, HC multiplier 4,
+at most 16 local tokens and a norm. Cross-layer mode requires PP1, attention
+TP1/CP1 and no prefill CP. Unsupported shapes retain the previous effective
+path, terminal post remains materialized, and kernel/state errors propagate.
+The existing TileLang flag remains available for other shapes. Adapter and
+official SGLang sources are unchanged; normal adapter activation is required
+for model services. No EPLB/expert-location changes belong to this commit.
+
+Fifteen targeted CPU tests pass, including the real IHCState/residual
+lifecycle, repeated forwards, empty/fallback/terminal cases and dispatch
+ordering. Standalone HCU numerical and changed-input Graph replay checks
+pass at atol 0.02/rtol 0.01. T1/T7/T16 warm component measurements are
+23.22/23.31/23.55 to 13.68/16.13/21.18 microseconds; larger token counts
+regress and are excluded. This is component evidence, not model throughput.
+The wider nine-module selection has 51 passes, one skip and five fixture
+errors, all reproduced from HEAD copies (one `_simulate_acceptance`, four
+`layout`/`_host_layer_index`); those fixtures are not changed here.
+
+A joint candidate with the separately developed DFLY top1 fusion was checked
+using one eight-device Prefill plus one eight-device Decode deployment.
+The iHC plus separate RMSNorm kernel total is 6.228 to 3.914 ms per VERIFY
+bs1 graph, averaged over eight ranks. Actual candidate graphs contain 155
+`_hy4_ihc_post_stage1` and 156 `_hy4_ihc_pre_stage2_norm` launches. This is
+historical Prof comparison within a combined candidate, not an isolated
+iHC-only end-to-end A/B. Whole-service quality and joint timing are recorded
+with the DFLY integration below when that implementation is included.
+
+Source hashes, original dirty inputs, verified adjacent backups, numerical
+and model evidence are retained under `${DEPLOY_ROOT}/artifacts/ihc_fusion_20261203`
+and `${DEPLOY_ROOT}/prof_1203/ihc_top1_combined_20261203`. The external Decode
+launcher exports this variable with default `0`, preserving caller values;
+it is outside this repository. This commit does not restart the shared
+service or claim a profiler-off TPOT benefit.

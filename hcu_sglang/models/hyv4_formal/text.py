@@ -60,6 +60,12 @@ from hcu_sglang.models.hyv4_ihc_tilelang import (
 )
 from sglang.srt.environ import envs
 from hcu_sglang.models.hyv4_formal.layersplit import prepare_layer_split_forward
+from hcu_sglang.models.hyv4_formal.ihc_boundary import (
+    BoundaryIHCState,
+    cross_layer_enabled,
+    fusion_mode,
+    try_fused_boundary,
+)
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import BumpAllocator, get_device_capability, is_cuda
 
@@ -325,6 +331,9 @@ class HYV4HCLayer(nn.Module):
     def pre(self, hidden_states: torch.Tensor, norm: RMSNorm | None = None):
         if hidden_states.shape[0] == 0:
             return hidden_states[:, 0].contiguous(), hidden_states.new_zeros((0, self.hc_mult), dtype=torch.float32), hidden_states
+        fused = try_fused_boundary(None, hidden_states, None, self, norm)
+        if fused is not None:
+            return fused
         fuse_norm = (
             norm is not None
             and hidden_states.is_cuda
@@ -363,6 +372,9 @@ class HYV4HCLayer(nn.Module):
         return (result + residual.float()).to(output.dtype)
 
     def post_pre(self, output, residual, post, next_layer, norm):
+        fused = try_fused_boundary(output, residual, post, next_layer, norm)
+        if fused is not None:
+            return fused
         if (
             output.is_cuda
             and not envs.SGLANG_OPT_HY4_IHC_TILELANG.get()
@@ -853,7 +865,18 @@ def _build_stages(
             hidden_states, residual, post_gate, hc_mlp_layer, out_norm
         )
 
-    residual = IHCState(
+    state_type = IHCState
+    state_kwargs = {}
+    if cross_layer_enabled():
+        state_type = BoundaryIHCState
+        state_kwargs = {
+            "attn_post_pre": lambda output, residual, gate, norm: try_fused_boundary(
+                output, residual, gate, hc_attn_layer, norm
+            ),
+            "defer_ffn_post": layer_id + 1 < config.num_hidden_layers,
+        }
+    residual = state_type(
+        **state_kwargs,
         expand=hc_attn_layer.prepare_input,
         attn_pre=hc_attn_layer.pre,
         ffn_pre=hc_mlp_layer.pre,
@@ -996,6 +1019,13 @@ class HYV4Model(nn.Module):
         super().__init__()
         # Fail at startup: no hpc, or an empty batch, would otherwise skip the check.
         _validate_ihc_policy()
+        mode = fusion_mode()
+        if mode:
+            logger.info(
+                "HY4 iHC boundary fusion: mode=%d cross_layer=%s",
+                mode,
+                cross_layer_enabled(),
+            )
         self.config = config
         self.pp_group = get_parallel().pp_group
         if self.pp_group.is_first_rank:
