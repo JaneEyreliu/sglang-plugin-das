@@ -320,8 +320,9 @@ class HYV4FlashDFly(nn.Module):
         head = self.lm_head
         shard = head.shard_indices
         weight = head.weight[: shard.num_org_elements]
-        logits = torch.mm(hidden, weight.T, out_dtype=torch.float32)
-        local_max, local_arg = logits.max(dim=-1)
+        from hcu_sglang.speculative_dfly.fused_top1 import local_greedy
+
+        local_max, local_arg = local_greedy(hidden, weight)
         local_ids = local_arg + shard.org_vocab_start_index
         tp_group = getattr(head, "tp_group", get_parallel().tp_group)
         if tp_group is None or tp_group.world_size == 1:

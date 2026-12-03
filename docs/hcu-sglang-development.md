@@ -5919,3 +5919,66 @@ and `${DEPLOY_ROOT}/prof_1203/ihc_top1_combined_20261203`. The external Decode
 launcher exports this variable with default `0`, preserving caller values;
 it is outside this repository. This commit does not restart the shared
 service or claim a profiler-off TPOT benefit.
+
+
+## 2026-12-03 HY4 DFLY fused draft projection and top1
+
+`SGLANG_HY4_DFLY_FUSED_TOP1=1` enables the optional local draft LM-head
+projection plus top1 implementation; the default is `0` and the flag is read
+at import, so changing it requires process restart. Eligible gfx938 inputs
+are BF16 hidden/weight, K6144, M1..16, unit inner hidden stride and contiguous
+weight. Unsupported inputs use the existing FP32-output torch.mm plus max.
+Cross-rank score/id selection remains in the existing model path, and the
+target/main LM head is not fused.
+
+The projection accumulates in FP32, reduces each vocabulary tile, then
+combines tile winners using the lowest token ID for ties. This avoids the
+full logits output in the runtime path. Both fusions can be enabled before
+starting the existing Decode launcher in its service container:
+
+```bash
+export SGLANG_HY4_IHC_BOUNDARY_FUSION=2
+export SGLANG_HY4_DFLY_FUSED_TOP1=1
+bash "${DEPLOY_ROOT}/py_scr/run_hy4_decode.sh" s4
+```
+
+The external launcher exports both flags with default `0` and preserves
+explicit caller values; its original bytes were backed up before editing.
+Prefill and Router scripts are unchanged. The shared service uses CP8/EP8
+Prefill and DP-attention8/EP8 Decode, DFLY7, FP8 KV and full Decode graphs.
+All eight Decode ranks log both fusions and the captured kernels prove
+actual dispatch: six `project_top1` plus six `_top1_combine` per VERIFY bs1.
+
+Joint model checks: smoke 10/10; GSM8K first200 is 194/200, invalid0 and
+normal_stop200, versus historical same-entry 193/200. Two old wrong cases
+become correct and one old correct case (idx100, gold175, output765) becomes
+wrong. The aggregate result is not bitwise or per-case equivalence and the
+new wrong case has not been causally assigned to either fusion. The initial
+numeric long-concurrent check has one length stop at max_new_tokens256;
+that failure is retained. A separate same-input four-grid diagnostic with
+max_new_tokens1024 passes all six short/long single/concurrent requests with
+normal stops; the non-greedy arithmetic check also passes. The original
+controller remains failed, with the extended-budget completion recorded
+separately. These checks do not establish full-model accuracy equivalence.
+
+The user-specified historical P/D baseline is reused without restarting a
+baseline service. All eight Prof request JSON files are byte-identical:
+eight concurrent requests, input32768/output2048, twenty VERIFY bs1 graphs
+on every Decode rank. Eight-rank mean GPU graph span is 91.367 to 86.110 ms
+(-5.754%); graph-start period 95.764 to 89.736 ms (-6.295%); draft projection
+plus max/top1 kernel total 8.939 to 4.762 ms (-46.728%). Graph calls fall
+4405 to 4094 when both fusions are enabled. Baseline draft reduction time
+is included, and iHC accounting includes the separate RMSNorm work it absorbs.
+Kernel sums are not added as overlapping wall-clock savings. Random seeds,
+KV capacity, acceptance/context positions and other kernel timings differ;
+these are historical Prof observations, not fresh profiler-off A/B or TPOT.
+
+The actual triage wrapper and TraceLens both return zero. TraceLens graph
+mapping warnings remain, so exact groups use runtime correlation and VERIFY
+annotations. No public model diagram matches HY4; the report records
+no_match. Component and wider CPU regression boundaries are recorded in the
+iHC entry above. Repository checks and the generated guide are refreshed
+for the commit snapshots. The shared candidate service remains running;
+organizing these commits does not modify its runtime sources or restart it.
+Raw quality/Prof requests, outputs and hashes remain in
+`${DEPLOY_ROOT}/prof_1203/ihc_top1_combined_20261203`.
