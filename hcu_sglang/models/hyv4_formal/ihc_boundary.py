@@ -38,8 +38,15 @@ def cross_layer_enabled():
 def _boundary_op():
     from hcu_adapter.hy4_flash_ops.hy4_ihc import hy4_ihc_post_pre_norm
 
-    logger.info("HY4 iHC HCU boundary fusion enabled (mode=%d, max_tokens=16)", fusion_mode())
+    logger.info("HY4 iHC HCU boundary fusion enabled (mode=%d)", fusion_mode())
     return hy4_ihc_post_pre_norm
+
+
+def _medium_boundary_supported(num_tokens, device):
+    from hcu_adapter.hy4_flash_ops import hy4_ihc
+
+    supported = getattr(hy4_ihc, "ihc_boundary_fusion_supported", None)
+    return supported is not None and supported(num_tokens, device)
 
 
 def try_fused_boundary(output, residual, post, next_layer, norm):
@@ -49,7 +56,7 @@ def try_fused_boundary(output, residual, post, next_layer, norm):
         or not residual.is_cuda
         or residual.dtype != torch.bfloat16
         or residual.ndim != 3
-        or residual.shape[0] > 16
+        or residual.shape[0] > 64
         or residual.shape[1:] != (4, 6144)
         or norm.weight.numel() != 6144
     ):
@@ -62,6 +69,8 @@ def try_fused_boundary(output, residual, post, next_layer, norm):
         or post.shape != residual.shape[:2]
         or post.dtype != torch.float32
     ):
+        return None
+    if residual.shape[0] > 16 and not _medium_boundary_supported(residual.shape[0], residual.device):
         return None
     p = next_layer.hc_pre
     if p.hc_fn.weight.dtype != torch.float32:

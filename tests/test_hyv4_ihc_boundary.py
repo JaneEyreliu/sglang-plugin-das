@@ -120,7 +120,7 @@ class FusionDispatchTests(unittest.TestCase):
         norm = SimpleNamespace(weight=torch.ones(6144), variance_epsilon=1e-5)
         with patch.object(boundary, 'fusion_mode', return_value=1), patch.object(boundary, '_boundary_op') as op:
             for t, h, dtype, cuda in ((7, 6144, torch.bfloat16, False),
-                                      (32, 6144, torch.bfloat16, True),
+                                      (65, 6144, torch.bfloat16, True),
                                       (7, 4096, torch.bfloat16, True),
                                       (7, 6144, torch.float32, True)):
                 r = torch.zeros((t, 4, h), dtype=dtype)
@@ -144,6 +144,30 @@ class FusionDispatchTests(unittest.TestCase):
             result = boundary.try_fused_boundary(None, r, None, layer, norm)
         self.assertEqual(result, (reduced, gate, updated))
         self.assertIs(op.call_args.args[3], p.hc_fn.weight)
+
+    def test_medium_verify_tokens_dispatch_through_adapter_capability(self):
+        p = SimpleNamespace(hc_fn=SimpleNamespace(weight=torch.empty((8, 24576))),
+                            hc_scale=torch.ones(2), hc_base=torch.zeros(8),
+                            magnitude=2.0, rms_norm_eps=1e-5, hc_eps=1e-6)
+        layer = SimpleNamespace(hc_pre=p)
+        norm = SimpleNamespace(weight=torch.ones(6144), variance_epsilon=1e-5)
+        for t in (17, 21, 28, 32, 56, 64):
+            with self.subTest(tokens=t):
+                r = torch.zeros((t, 4, 6144), dtype=torch.bfloat16).as_subclass(FakeCudaTensor)
+                updated, reduced, gate = object(), object(), object()
+                op = Mock(return_value=(updated, reduced, gate))
+                with patch.object(boundary, 'fusion_mode', return_value=2), patch.object(boundary, '_medium_boundary_supported', return_value=True) as supported, patch.object(boundary, '_boundary_op', return_value=op):
+                    result = boundary.try_fused_boundary(None, r, None, layer, norm)
+                self.assertEqual(result, (reduced, gate, updated))
+                supported.assert_called_once_with(t, r.device)
+                op.assert_called_once()
+
+    def test_medium_tokens_keep_fallback_without_adapter_capability(self):
+        r = torch.zeros((28, 4, 6144), dtype=torch.bfloat16).as_subclass(FakeCudaTensor)
+        norm = SimpleNamespace(weight=torch.ones(6144), variance_epsilon=1e-5)
+        with patch.object(boundary, 'fusion_mode', return_value=2), patch.object(boundary, '_medium_boundary_supported', return_value=False), patch.object(boundary, '_boundary_op') as op:
+            self.assertIsNone(boundary.try_fused_boundary(None, r, None, None, norm))
+            op.assert_not_called()
 
     def test_cross_layer_layout_scope(self):
         base = dict(pp_size=1, attn_tp_size=1, attn_cp_size=1, enable_prefill_cp=False)

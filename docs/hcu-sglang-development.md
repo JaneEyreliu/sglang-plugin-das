@@ -5982,3 +5982,26 @@ for the commit snapshots. The shared candidate service remains running;
 organizing these commits does not modify its runtime sources or restart it.
 Raw quality/Prof requests, outputs and hashes remain in
 `${DEPLOY_ROOT}/prof_1203/ihc_top1_combined_20261203`.
+
+
+## HY4 iHC medium-token boundary fusion（2026-12-03）
+
+本轮修复 block7、VERIFY bs4 时本 rank T=28 超过原 16-token 门槛、iHC 融合回退的问题。plugin 的 ihc_boundary 允许最多 64 token，并向 adapter 查询实际支持能力；缺少新能力的旧 adapter、未验证架构及更大 T 保留当前有效 fallback。
+
+adapter 在 gfx938、BF16、HC4、hidden6144、17≤T≤64、未融合上一个输出 norm 时，采用 token tile32、K split128、4 warps 的三项 BF16 权重展开 dot 统计，第二阶段并行归约 split，保留 iHC 输出写入 BF16 后再进行 RMSNorm 的舍入语义。T≤16 和其他原路径实现保持原样。新增 GPU kernel 名为 `_hy4_ihc_pre_stage2_norm_parallel`；第一阶段复用 `_hy4_ihc_post_stage1` / `_hy4_ihc_pre_stage1_tokens` 的 dot 分支。
+
+开关仍为 `SGLANG_HY4_IHC_BOUNDARY_FUSION=1/2`（默认 0）；mode2 的跨层 PP/TP/CP 条件不变。`SGLANG_OPT_HY4_IHC_TILELANG` 继续只控制未命中时的 fallback。组合运行需要 adapter 与 plugin 一起更新并重启进程，避免旧模块或已捕获 Graph 继续使用原分派。
+
+社区参照为 vLLM PR #68770（head 85e93d74e7a772bee78b2ba985c5890baa402ba0）及 #69780（head e2c8e7f38c91fffbf163310dae10f5aa05fac2a4）的分形状选择、三项 BF16 gate 权重投影及两阶段边界。NVIDIA CTA cluster、TMA、PDL 未迁入；不改变本地 BF16 舍入契约。
+
+本次在 gfx938 的 Torch2.13 和 phb_hy4 的 Torch2.11 环境分别完成 78 个非空 case 及 6 个空输入 case；覆盖 post+pre+norm / pre+norm、三 seed、T=1/7/14/16/17/21/28/32/33/56/64/65/128、变输入 Graph 重放和原小 T 分支逐位比较。T=28 的 Torch2.13 完整 post+pre+norm 从 TileLang 约24.09 us 降至17.01 us。上述为组件验证。后续已完成独立的真实 P/D 整模型 A/B，结果见下文；组件耗时不代替整模型收益。原始数据与独立 Torch2.11 数字见本次私有实验报告。
+
+提交范围为 adapter kernel/能力查询、plugin 分派及相关回归；独立 model.py/text.py 的 EPLB/expert-location 改动保留。修改前同目录备份、文件 SHA 和验证回执存于本次私有实验目录。未修改 phb/official_0522 源码、未更换其安装包、未启停常驻服务。
+
+本次整模型复核（2026-12-03）：组合依赖 adapter-das `d88291916be2a20bcff270e266903e5194604f57`。真实 Mooncake P/D（P=CP8/EP8、D=TP8/EP8/attention-DP8），DFLY width7，C32、32768输入/2048输出；两组固定 DFLY TOP1=1、NCCL scheduler sync all-gather=1、seed12345，仅切 Decode iHC mode0→2。8 rank 各采到20个 VERIFY bs4、g_sq28 的完整图，新边界为 `_hy4_ihc_post_stage1 → _hy4_ihc_pre_stage2_norm_parallel`。每rank每step的155组边界累计 kernel 时间节省2.22～2.35 ms；TP0 verify图跨度122.519→119.941 ms，连续verify图起点周期130.340→127.654 ms。
+
+关闭Profiler各测一轮：请求token256～1792平均流式TPOT 24.372→23.986 ms/token（下降1.58%）；全32路共同稳态窗口平均请求TPOT 24.757→24.584 ms/token（下降0.70%）。真实平均接受长度5.166→5.128；以上单轮结果受动态batch、DP分配与计时波动影响，不作稳定SLA承诺。
+
+GSM8K同一前200题、C32、greedy、boxed no_think模板：两组均193/200（96.5%），invalid=0，全部normal stop。逐题3个正确→错误、3个错误→正确，完全相同文本34/200；总分持平不代表逐token一致，也不是全量1319题验收。首次冷P采集因32路未同时稳定，profiler未armed，该轮已排除，正式两组均使用预热P缓存。
+
+原始请求/response、16份rank trace、上游triage与TraceLens报告、源码SHA、实际进程环境、提交前清理与备份回执在 `${DEPLOY_ROOT}/prof_1203/ihc_t28_pd_20261203`；完整数值原件仍在 `${DEPLOY_ROOT}/artifacts/ihc_large_t_20261203`。本次P/D与router已停止；只清理本任务服务。原始Decode脚本的NCCL开关已独立备份持久化，该脚本在Git仓之外，不混入两仓提交。
