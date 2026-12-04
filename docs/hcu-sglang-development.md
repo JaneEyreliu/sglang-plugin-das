@@ -6031,3 +6031,42 @@ DP metadata schema 保留原有 12 列，并追加 seed 数量、VERIFY 数量�
 默认启用版本整模型复验：未设置专用 seed Graph 环境变量，width4 服务启动，算术短请求221正常结束；24路旧请求加8路新请求、2048输入/512输出完成，8rank各40轮均为40次GraphLaunch、0轮eager。TP0包含3轮seed（2 idle、1 active），新增请求进入后恢复VERIFY；最终保留此width4服务运行。启动脚本和新Prof在 `${DEPLOY_ROOT}/prof_1204/dfly_seed_graph_20261204/default_graph`，本轮带Profiler的TPOT不作正式性能收益。
 
 指定12月3日数据集Prof的server_args确认DFLY width4、max_running_requests32、DP8/EP8、W4A8/E4M3。TP0旧正常VERIFY bs4图跨度112.245 ms（6轮）对本次91.324 ms（17轮），观察差值20.921 ms；旧eager轮451.052 ms，对本次seed加下一轮VERIFY bs4共174.554 ms，观察差值276.498 ms。后者已计入seed后旧请求仍需完成的VERIFY及两阶段之间调度，不用451减单独seed约59ms。历史输入/上下文、随机种子和融合环境不完全相同，正常图收益不能全部归给seed修复，也不能声称每个step固定节省276ms。原件关联、8rank统计、triage和TraceLens回执见同实验根的 `historical_1203`。
+
+## Scheduler active-rank mask 同步修复（2026-12-04）
+
+`MLPSyncBatchInfo.all_gather` 的 inactive-rank fallback 使用固定形状的
+`torch.where(..., out=tp_info)`，替换 GPU 布尔高级索引。继续使用当前后端的
+active-rank tensor，在原汇总缓冲原地写入完整 fallback 行，保留 CPU/NCCL、
+TP/CP 布局、短 mask 扩展及多余槽截断语义；不改变 schema、collective 或 DFLY 阶段投票。
+此改动避免该索引产生的 nonzero/scan 及 4B D2H，同步结果原有的一次 D2H 保留。
+WORLD reduce 分支另一个 missing-row 索引未修改，不宣称所有路径的同步均消失。
+
+回归位于 `tests/runtime/prefill_sync_mask.py`：修复前真实 metadata 路径会触发
+`aten.index_put_`，新增反例失败；修复后 8 项 CPU 检查通过，覆盖全 active、混合/全
+inactive、非零 activity 值、DP/TP/CP 视图及短/长 mask。独立 GPU 后处理数值检查通过，
+trace 中 nonzero=0、scan=0、4B D2H=0、where=1；该探针替代 wire exchange，不冒充
+多卡 NCCL 联测。现有四进程真实 Gloo 回归也通过 DP4、DP2/CP2、WORLD reduce 和非零
+global-root 子组。首轮测试因容器 hostname 解析停在 rendezvous，改用 loopback 重跑成功。
+
+部署实验单独将 Decode 的 `SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH`
+设为 0，Prefill 保持 1；此提交不修改该开关的默认值，也不将实验启动脚本并入源码。
+固定 width4、32 路动态到达、2048 输入/512 输出，候选三轮无 Profiler TPOT 均值
+22.591 ms/token，对之前同请求三轮基线 23.265 ms/token 下降 2.90%；输出块 P99
+均值 177.778→185.099 ms，增加 4.12%，首轮 242.271 ms 的异常完整保留。
+没有重新跑基线，也未将 Gloo 与 where 的收益拆分；历史时点和三次重复限制仍在。
+
+8 rank 普通 Prof 各 40 张 Graph、0 eager，metadata NCCL、152B H2D、1216B D2H
+及 4B D2H 均为 0。逐 rank 中位数再取均值的主图间隔为 4.904→0.451 ms，
+平均值为 5.103→1.020 ms；124/142 个 bs4 rank 边界在上一图结束前已提交下一图，
+CPU 准备时间本身未缩短。带 CPU 栈 Prof 独立保存，显示剩余暴露开销涉及 Gloo
+gather/broadcast 的等待尾部、阶段切换及 load_batch/small_copy 的 Host 分派，
+不把整段重叠等待或栈采集开销当作可兑现收益。
+
+相同固定算术四格（38～32768 输入 token）6/6 正常结束且答案通过；不是完整 GSM8K
+或逐 token 等价验收。此前基线长并发复验 5/6、4/6 的失败仍保留，不能据本轮通过
+宣称其根因已修复。按 P99 不劣化的验收口径，Gloo 候选未通过：TPOT 下降不能
+抵消 P99 增加，因此不能判定整体有收益，也不推荐保留该后端切换。部署决策回到
+NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完整实验、源 SHA、调用栈窗口及工具
+回执分别见 `${DEPLOY_ROOT}/runtime_env/experiments/20261204_active_rank_where/` 和
+`${DEPLOY_ROOT}/runtime_env/experiments/20261204_gloo_mask_w4_c32/`，Prof 原件在
+`${DEPLOY_ROOT}/prof_1204/04_gloo_mask/20261204_gloo_mask_w4_c32/`。

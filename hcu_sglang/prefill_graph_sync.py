@@ -897,7 +897,12 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
                 dtype=tp_active_ranks.dtype,
                 device=tp_active_ranks.device,
             )
-        tp_info[tp_active_ranks[:num_ranks_in_tp_info] == 0] = fallback_tensor
+        N.torch.where(
+            (tp_active_ranks[:num_ranks_in_tp_info] == 0).unsqueeze(1),
+            fallback_tensor,
+            tp_info,
+            out=tp_info,
+        )
 
         # One D2H for every field: each `.item()` / `.tolist()` on a device
         # tensor is its own stream sync. Copy the whole tensor, not the
