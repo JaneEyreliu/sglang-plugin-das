@@ -786,6 +786,7 @@ class ScheduleBatch(_NativeScheduleBatch):
 class MLPSyncBatchInfo(_NATIVE_INFO[0]):
     cp_num_tokens: int = 0
     global_cp_num_tokens: Optional[List[int]] = None
+    dfly_phase_fields: tuple = (0, 0, 0, 0, 0, 0, 1)
 
     def _get_local_tensor(self, device, dtype=N.torch.int64) -> N.torch.Tensor:
         return N.torch.tensor(
@@ -802,6 +803,7 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
                 int(self.is_health_check),
                 self.attention_pairs,
                 self.cp_num_tokens,
+                *self.dfly_phase_fields,
             ],
             device=device,
             dtype=dtype,
@@ -822,6 +824,7 @@ class MLPSyncBatchInfo(_NATIVE_INFO[0]):
                 0,  # is_health_check
                 0,  # attention_pairs
                 0,  # cp_num_tokens
+                0, 0, 0, 0, 0, 0, 1,
             ],
             device=device,
             dtype=dtype,
@@ -1205,6 +1208,7 @@ def prepare_mlp_sync_batch_raw(
         cpu_group=tp_group.cpu_group,
     )
 
+    dfly_selection = getattr(model_runner, "dfly_phase_selection", None)
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -1212,6 +1216,7 @@ def prepare_mlp_sync_batch_raw(
         num_tokens=num_tokens,
         num_tokens_for_logprob=num_tokens_for_logprob,
         cp_num_tokens=cp_num_tokens,
+        dfly_phase_fields=(dfly_selection.sync_fields if dfly_selection is not None else (0, 0, 0, 0, 0, 0, 1)),
         can_run_decode_cuda_graph=can_run_decode_cuda_graph,
         can_run_draft_cuda_graph=can_run_draft_cuda_graph,
         can_run_prefill_cuda_graph=can_run_prefill_cuda_graph,
@@ -1234,6 +1239,9 @@ def prepare_mlp_sync_batch_raw(
             use_all_reduce=use_world_group,
         )
 
+    if dfly_selection is not None:
+        local_batch = dfly_selection.select(mlp_sync_info, get_idle_batch)
+        num_tokens = mlp_sync_info.num_tokens
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (

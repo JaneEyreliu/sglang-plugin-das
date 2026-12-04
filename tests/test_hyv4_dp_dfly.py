@@ -32,7 +32,7 @@ class DFlyDPTests(unittest.TestCase):
                          compute_dflash_sampling_correct_drafts_and_bonus=lambda **kw: expected,
                          SpecTpSyncSite=SimpleNamespace(DFLASH_ACCEPT_SAMPLE="sample"))
             accept = extract("hcu_sglang/speculative_dfly/worker.py", "DFlyWorkerV2", "_accept", scope)
-            worker = SimpleNamespace(block_size=2, _tp_sync=SimpleNamespace(
+            worker = SimpleNamespace(block_size=2, _simulate_acceptance=None, _tp_sync=SimpleNamespace(
                 sync=lambda *args: calls.append(args)))
             batch = SimpleNamespace(sampling_info=SimpleNamespace(is_all_greedy=False))
             draft = SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
@@ -176,6 +176,7 @@ class DFlyDPTests(unittest.TestCase):
                      CaptureHiddenMode=SimpleNamespace(FULL="full"), GenerationBatchResult=lambda **kw: SimpleNamespace(**kw),
                      make_draft_input_v2=lambda **kw: SimpleNamespace(**kw))
         obj = SimpleNamespace(device="cpu", block_size=7, _target_worker=SimpleNamespace(forward_batch_generation=target_forward))
+        obj.model_runner = SimpleNamespace()
         result = extract("hcu_sglang/speculative_dfly/worker.py", "DFlyWorkerV2", "_forward_idle", scope)(obj, batch, lambda x: calls.append(("publish", x)))
         self.assertEqual([x[0] for x in calls], ["prepare", "target", "publish"])
         self.assertIs(calls[0][1], batch)

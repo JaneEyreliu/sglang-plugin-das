@@ -6005,3 +6005,29 @@ adapter 在 gfx938、BF16、HC4、hidden6144、17≤T≤64、未融合上一个�
 GSM8K同一前200题、C32、greedy、boxed no_think模板：两组均193/200（96.5%），invalid=0，全部normal stop。逐题3个正确→错误、3个错误→正确，完全相同文本34/200；总分持平不代表逐token一致，也不是全量1319题验收。首次冷P采集因32路未同时稳定，profiler未armed，该轮已排除，正式两组均使用预热P缓存。
 
 原始请求/response、16份rank trace、上游triage与TraceLens报告、源码SHA、实际进程环境、提交前清理与备份回执在 `${DEPLOY_ROOT}/prof_1203/ihc_t28_pd_20261203`；完整数值原件仍在 `${DEPLOY_ROOT}/artifacts/ihc_large_t_20261203`。本次P/D与router已停止；只清理本任务服务。原始Decode脚本的NCCL开关已独立备份持久化，该脚本在Git仓之外，不混入两仓提交。
+
+## HY4 DFLY P/D seed Graph（2026-12-04）
+
+本轮为普通 target 首次 decode 增加独立的 DECODE、每请求 1 token、LAST hidden 图。满足已验证支持条件且原生 Decode Graph 已启用时，默认捕获和使用 seed Graph，不需要专用环境变量；原生关闭 Graph 或不支持的组合保留有效 legacy 路径。target seed 继续消费原 P/D bonus token，并使用原 prepare_for_decode 生成的 position、seq_lens 和 KV 位置；hidden/top-k 在 D 侧计算，不新增 P→D hidden/top-k 协议。采样、draft state 写回、单 token 输出计数及 FutureMap 发布继续沿原路径执行。
+
+实现位于 speculative_dfly 的 seed_graph、phase_plan、seed_scheduler 和 worker。seed runner 复用 DecodeCudaGraphRunner，使用独立 DSA backend 和 metadata arena，保留 VERIFY 原图；seed-idle 使用保留的 request/KV padding 槽，不采样或写真实请求的 draft state。捕获恢复 RNG，并在框架最终 KV/权重调整后校验资源签名；签名失效保留统一 legacy 回退，图开始执行后不重试 eager。这里的就绪校验不建立在线换权重或动态 EP 重组的支持承诺。
+
+DP metadata schema 保留原有 12 列，并追加 seed 数量、VERIFY 数量、seed bucket 能力位、前轮 seed 标志、epoch、协议版本和 VERIFY 图票。一次原有交换选择全组 SEED 或 NORMAL；缺 bucket/能力时全组 LEGACY。只有选中批次才准备 decode 输入，旧 VERIFY 请求在 SEED 阶段保留；有旧请求时 seed 后先执行一轮 VERIFY，避免连续新请求饿死旧请求。SEED 切换结算已有结果；seed 后的结果必须在下一轮计数交换前结算和过滤，防止 EOS 已释放的请求仍进入 VERIFY。
+
+请求槽状态按请求对象及 req_generation 绑定，seed state 写回后发布 ready，后续读等待对应 forward-stream 事件；不以未初始化的 hidden/top-k 伪装有效 draft input。首版门控为 formal HY4、gfx938、TP8/attention-DP8/EP8、PP1/CP1/DCP1、BF16、现有 BF16/E4M3 KV、DFLY width4/7，且关闭 HiSparse、TBO 和 scheduler skip-all-gather。当前验证覆盖项及不足见本次实验记录，门控允许不代表所有组合均已验收。
+
+配套框架补丁见 [seed Graph 通用 seam](../patches/sglang/dfly-pd-seed-graph.patch)，需应用到同一部署的 sglang 源码。补丁提供显式 capture contract、runner 选择、实际 graph batch 输出、启动 finalization 及延后 decode 输入准备的接口；默认调用保持原路径。adapter kernel 无新增修改。框架副本没有独立 Git 元数据，补丁及修改前 SHA 单独留存。
+
+默认启用版 CPU 接线/生命周期回归运行 41 项，1 项 GPU opt-in 跳过；其余通过。新增默认捕获、原生关闭 Graph、Flash 回退及非 P/D 入口的启动验证。额外 6 项同步生产/消费测试通过；四进程真实 Gloo 验证 seed/idle/公平性/统一回退，并复核 DP4、DP2/CP2、WORLD reduce 及非零 root 子组的同步。全仓 CPU 尝试运行 590 项，记录 34 个 failure、10 个 error、46 个 skip，涉及来源哈希/契约及环境等问题；未逐一完成基线归因，原始日志保留，不能宣称全仓门禁已全绿。
+
+真实 P/D 为 CP8/EP8 Prefill、DP8/EP8 Decode、KV E4M3，固定 iHC=2、DFLY TOP1=1、NCCL scheduler sync=1；首次 A/B 时基线与候选只切实验 seed Graph 开关；整理提交时已删除该专用开关，最终版本在支持范围内默认启用。动态请求为8路旧请求后分四波加入16路新请求，每请求2048输入/512输出。width4 基线每rank40轮中有4轮eager、36次GraphLaunch，候选40次GraphLaunch、0轮eager；width7 为37次/3轮变为40次/0轮。阶段标记 `DFLY_PD_SEED_GRAPH` / `DFLY_PD_SEED_IDLE` 是 user_annotation，实际图命中以作用域内 hipGraphLaunch 和关联 GPU kernel 证明，本轮没有新增 GPU 融合数学 kernel。
+
+关闭 Profiler：width4 单轮 TPOT 22.271→21.569 ms/token，旧请求输出块间隔 P99 409.561→216.496 ms；width7 各三轮均值 TPOT 15.188→14.979 ms/token（下降1.38%，落在基线14.363～15.796 ms/token的波动内），输出块间隔 P99 均值358.521→207.698 ms。TPOT 使用累计输出64→448 token窗口；流式输出块间隔不等于逐token ITL。该动态负载观察到尾部改善，不能声明稳定 TPOT 或所有负载的收益。
+
+同一前200题 GSM8K、C32：width4 为193/200→193/200，1题正确变错误、1题错误变正确；width7 为195/200→194/200，题号87/163/187正确变错误、100/78错误变正确。两组请求哈希一致，均invalid0、normal_stop200，完全相同文本分别46/200、49/200；不声称逐题或逐token等价。独立同输入完整 GPU hidden/top-k/KV oracle、全部非贪心及取消边界和全量1319题尚未验收。
+
+第一次候选在 seed-idle 的 ForwardBatch ABI 上失败；第二次在 seed EOS 后的请求槽生命周期上失败，均保留输入和日志，并补充反例。另一次在加载模型前的 native 通信初始化中 segfault，单卡逐设备张量检查通过，日志单独保留。width7 首次仅重启D后出现旧Mooncake buffer注册失配，开关0也复现；整套P/D重启后正式复测通过，失败轮不计入结果。证据与启动脚本位于 `${DEPLOY_ROOT}/prof_1204/dfly_seed_graph_20261204`，源码快照和同目录备份回执位于 `${DEPLOY_ROOT}/artifacts/dfly_seed_impl_20261204`。width4/7 的首轮验证均已完成。默认启用版本的复验、指定历史 Prof 比较及提交记录另存本次实验目录；历史实验中的开关不再是当前运行配置。
+
+默认启用版本整模型复验：未设置专用 seed Graph 环境变量，width4 服务启动，算术短请求221正常结束；24路旧请求加8路新请求、2048输入/512输出完成，8rank各40轮均为40次GraphLaunch、0轮eager。TP0包含3轮seed（2 idle、1 active），新增请求进入后恢复VERIFY；最终保留此width4服务运行。启动脚本和新Prof在 `${DEPLOY_ROOT}/prof_1204/dfly_seed_graph_20261204/default_graph`，本轮带Profiler的TPOT不作正式性能收益。
+
+指定12月3日数据集Prof的server_args确认DFLY width4、max_running_requests32、DP8/EP8、W4A8/E4M3。TP0旧正常VERIFY bs4图跨度112.245 ms（6轮）对本次91.324 ms（17轮），观察差值20.921 ms；旧eager轮451.052 ms，对本次seed加下一轮VERIFY bs4共174.554 ms，观察差值276.498 ms。后者已计入seed后旧请求仍需完成的VERIFY及两阶段之间调度，不用451减单独seed约59ms。历史输入/上下文、随机种子和融合环境不完全相同，正常图收益不能全部归给seed修复，也不能声称每个step固定节省276ms。原件关联、8rank统计、triage和TraceLens回执见同实验根的 `historical_1203`。

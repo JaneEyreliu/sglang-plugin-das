@@ -1,0 +1,180 @@
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -235,6 +235,7 @@
+         speculative_num_steps: Optional[int] = None,
+         speculative_num_draft_tokens: Optional[int] = None,
+         record_nolora_graph: bool = False,
++        capture_contract=None,
+     ):
+         super().__init__(model_runner)
+         self.record_nolora_graph = record_nolora_graph
+@@ -312,6 +313,11 @@
+         elif self.is_dllm:
+             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
+
++        if capture_contract is not None:
++            self.capture_forward_mode = capture_contract.forward_mode
++            self.capture_hidden_mode = capture_contract.capture_hidden_mode
++            self.captured_req_width = capture_contract.tokens_per_req
++
+         self.dllm_attention = self.attn_backend.dllm_attention
+         self.attention_graph_variants: Optional[AttentionGraphVariants] = (
+             self.dllm_attention.graph_variants(self.captured_req_width)
+@@ -342,6 +348,9 @@
+                 {bs for bs in self.capture_bs if bs <= max_requests} | {max_requests}
+             )
+             self.compile_bs = [bs for bs in self.compile_bs if bs <= max_requests]
++        if capture_contract is not None:
++            self.capture_bs = list(capture_contract.capture_bs)
++            self.compile_bs = [bs for bs in self.compile_bs if bs in self.capture_bs]
+         self.max_bs = max(self.capture_bs)
+         if KTRANSFORMERS_AVAILABLE:
+             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+@@ -712,6 +721,10 @@
+             )
+         return max(request_counts)
+
++    def replay_batch_size(self, forward_batch: ForwardBatch):
++        return (self._max_dp_batch_size(forward_batch) if self.require_mlp_tp_gather
++                else forward_batch.batch_size)
++
+     def can_run_graph(self, forward_batch: ForwardBatch):
+         # Disable for token embedding overrides (dynamic per-request)
+         if forward_batch.replace_embeds is not None:
+@@ -738,10 +751,7 @@
+         ):
+             return False
+
+-        if self.require_mlp_tp_gather:
+-            cuda_graph_bs = self._max_dp_batch_size(forward_batch)
+-        else:
+-            cuda_graph_bs = forward_batch.batch_size
++        cuda_graph_bs = self.replay_batch_size(forward_batch)
+
+         graph_key = self._make_graph_key(
+             cuda_graph_bs,
+@@ -1478,11 +1488,7 @@
+             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+         else:
+             raw_num_token = raw_bs * self.captured_req_width
+-            if self.require_mlp_tp_gather:
+-                max_batch_size = self._max_dp_batch_size(forward_batch)
+-                bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
+-            else:
+-                bs = self._pad_to_bucket(raw_bs, self.capture_bs)
++            bs = self._pad_to_bucket(self.replay_batch_size(forward_batch), self.capture_bs)
+             padded_num_tokens = bs * self.captured_req_width
+             graph_size_key = self._capture_graph_size(
+                 bs=bs, num_tokens=padded_num_tokens
+@@ -1680,6 +1686,8 @@
+
+     def get_spec_info(self, num_tokens: int):
+         spec_info = None
++        if self.capture_forward_mode.is_decode():
++            return None
+         if (
+             self.model_runner.spec_algorithm.is_eagle()
+             or self.model_runner.spec_algorithm.is_standalone()
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -286,6 +286,7 @@
+ class ModelRunnerOutput:
+     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
+     can_run_graph: bool
++    graph_batch_size: Optional[int] = None
+     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
+     routed_experts_output: Optional[TopkCaptureOutput] = None
+     indexer_topk_output: Optional[TopkCaptureOutput] = None
+@@ -1850,7 +1851,7 @@
+             output.routed_experts_output = experts_capturer.on_forward_end(
+                 forward_batch=forward_batch,
+                 can_run_graph=output.can_run_graph,
+-                cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
++                cuda_graph_batch=output.graph_batch_size,
+                 no_copy_to_cpu=no_copy_to_cpu,
+             )
+
+@@ -1858,7 +1859,7 @@
+             output.indexer_topk_output = indexer_capturer.on_forward_end(
+                 forward_batch=forward_batch,
+                 can_run_graph=output.can_run_graph,
+-                cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
++                cuda_graph_batch=output.graph_batch_size,
+                 no_copy_to_cpu=no_copy_to_cpu,
+             )
+
+@@ -1929,6 +1930,12 @@
+         forward_batch.mamba_cow_src_indices = None
+         forward_batch.mamba_cow_dst_indices = None
+
++    def select_decode_graph_runner(self, forward_batch):
++        return self.decode_cuda_graph_runner
++
++    def finalize_additional_cuda_graphs(self):
++        pass
++
+     def _forward_raw(
+         self,
+         forward_batch: ForwardBatch,
+@@ -1946,10 +1953,11 @@
+                 if self.device == "cpu"
+                 else forward_batch.forward_mode.is_cuda_graph
+             )
++            graph_runner = self.select_decode_graph_runner(forward_batch)
+             can_run_graph = bool(
+                 mode_check()
+-                and self.decode_cuda_graph_runner
+-                and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
++                and graph_runner
++                and graph_runner.can_run_graph(forward_batch)
+             )
+
+             if (
+@@ -1962,11 +1970,14 @@
+
+             # Replay cuda graph if applicable
+             if can_run_graph:
+-                ret = self.decode_cuda_graph_runner.execute(
++                ret = graph_runner.execute(
+                     forward_batch,
+                     pp_proxy_tensors=pp_proxy_tensors,
+                 )
+-                return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
++                return ModelRunnerOutput(
++                    logits_output=ret, can_run_graph=can_run_graph,
++                    graph_batch_size=getattr(graph_runner, "bs", None),
++                )
+
+             # DP / MLP-sync padding + attn-tp normalization. Only the decode
+             # cuda-graph path above pre-pads its static buffers and returns
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1156,6 +1156,7 @@
+             refresh_deep_gemm_layout_memory_budget,
+         )
+
++        model_runner.finalize_additional_cuda_graphs()
+         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
+
+         if (
+@@ -4332,7 +4333,9 @@
+             and req.next_output_finishes_by_length()
+         ]
+
+-    def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
++    def update_running_batch(
++        self, batch: ScheduleBatch, *, prepare_decode_inputs: bool = True
++    ) -> Optional[ScheduleBatch]:
+         """Update the running decoding batch in place; None skips decode this step."""
+         initial_bs = batch.batch_size()
+
+@@ -4424,7 +4427,8 @@
+             return batch
+
+         # Update batch tensors
+-        batch.prepare_for_decode()
++        if prepare_decode_inputs:
++            batch.prepare_for_decode()
+         return batch
+
+     def record_batch_in_overlap(self, batch: ScheduleBatch):

@@ -59,6 +59,7 @@ class Hyv4PDSchedulingTests(unittest.TestCase):
         prebuilt = [fresh, None]
         updates = []
         scheduler = NS(chunked_req=None, enable_hisparse=False,
+                       tp_worker=NS(model_runner=NS(dfly_seed_phase_enabled=False)),
                        batch_result_processor=NS(process_batch_result_prebuilt=lambda value: None),
                        dp_attn_adapter=NS(maybe_prepare_mlp_sync_batch=lambda value: value),
                        get_new_prebuilt_batch=lambda running: prebuilt.pop(0))

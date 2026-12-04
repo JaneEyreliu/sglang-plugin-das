@@ -23,7 +23,8 @@ class PrefillSyncCpuTests(unittest.TestCase):
         parallel=S(num_dp_ranks=1,attn_tp_size=1,attn_cp_size=1,enable_cp_tp_group_sharing=False,tp_group=S(device_group=None,cpu_group=None,device='cpu'))
         preparer=S(prepare_all_gather=lambda batch:(True,mode.value),compute_output=lambda info:(None,mode))
         with patch.object(N,'get_parallel',return_value=parallel),patch.object(N,'TboDPAttentionPreparer',return_value=preparer),patch.object(N,'world_dp_gather_enabled',return_value=False),patch.object(N,'check_cuda_graph_backend',side_effect=lambda phase,backend:backend==N.Backend.BREAKABLE),patch.object(N,'_ENABLE_METRICS_DP_ATTENTION',False),patch.dict(os.environ,{'SGLANG_SCHEDULER_SKIP_ALL_GATHER':'0','SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION':'0'}):
-            yield
+            with patch('sglang.srt.runtime_context.get_spec',return_value=S(speculative_algorithm=None)),patch('sglang.srt.runtime_context.get_disagg',return_value=S(disaggregation_mode='null')):
+                yield
 
     def args(self,batch):
         from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
@@ -48,7 +49,7 @@ class PrefillSyncCpuTests(unittest.TestCase):
 
     def test_info_schema_wire_width_and_fallback_cp_column(self):
         obj=N.MLPSyncBatchInfo(num_dp_ranks=1,tp_size=1,cp_size=1,num_tokens=7,num_tokens_for_logprob=1,can_run_decode_cuda_graph=False,can_run_draft_cuda_graph=True,can_run_prefill_cuda_graph=True,is_extend_in_batch=True,local_can_run_tbo=True,local_forward_mode=N.ForwardMode.EXTEND.value,cp_num_tokens=4)
-        self.assertIsInstance(obj,BASE[1]);self.assertEqual(obj._get_local_tensor('cpu').shape,(12,));self.assertEqual(obj._get_fallback_tensor('cpu')[-1].item(),0)
+        self.assertIsInstance(obj,BASE[1]);self.assertEqual(obj._get_local_tensor('cpu').shape,(19,));self.assertEqual(obj._get_fallback_tensor('cpu')[11].item(),0)
         obj.finalize_local();self.assertEqual(obj.global_cp_num_tokens,[4]);self.assertEqual(obj.tp0_info_cpu[0,11].item(),4)
 
     def test_schedule_record_declares_cp_counts_for_copy_and_pickle(self):

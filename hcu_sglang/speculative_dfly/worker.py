@@ -72,6 +72,10 @@ class DFlyWorkerV2(BaseSpecWorker):
         self._max_rows = self._max_verify_rows()
         self._topk_capture = self._bind_topk_capture()
         self.state: Optional[DFlyRequestState] = None
+        self.seed_graph = None
+        self._seed_state_done = None
+        from .phase_plan import SeedStateOwnership
+        self._seed_owners = SeedStateOwnership()
 
     def _max_verify_rows(self) -> int:
         graph = get_exec().graph.cuda_graph_config
@@ -145,6 +149,15 @@ class DFlyWorkerV2(BaseSpecWorker):
         if not isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend):
             raise ValueError("DFLY requires the DSA attention backend")
 
+    def init_cuda_graphs(self):
+        from .seed_graph import init_seed_graph
+        init_seed_graph(self)
+
+    def _state_owners(self, batch):
+        generations = self.model_runner.req_to_token_pool.req_generation
+        return tuple((req.kv.req_pool_idx, (id(req), int(generations[req.kv.req_pool_idx])))
+                     for req in batch.reqs)
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -196,7 +209,12 @@ class DFlyWorkerV2(BaseSpecWorker):
         the target hidden and indexer top-k into the draft state, then let the
         next round use the regular DFLY loop.
         """
-        batch.can_run_decode_cuda_graph = False
+        from hcu_sglang.speculative_dfly.seed_graph import seed_graph_context
+        plan = getattr(self.model_runner, "dfly_phase_plan", None)
+        seed_enabled = getattr(self.model_runner, "dfly_seed_phase_enabled", False)
+        use_graph = seed_enabled and plan is not None and plan.is_seed_graph
+        batch.can_run_decode_cuda_graph = use_graph
+        lease = self._seed_owners.claim(self._state_owners(batch)) if seed_enabled else None
         if batch.input_ids is None:
             # The PREBUILT transition relays the prefill bonus token; resolve it
             # here if the overlap relay did not already materialize it.
@@ -205,9 +223,11 @@ class DFlyWorkerV2(BaseSpecWorker):
                 dtype=torch.int64,
                 device=self.device,
             )
-        result = self.target_worker.forward_batch_generation(
-            batch, capture_hidden_mode=CaptureHiddenMode.LAST
-        )
+        with seed_graph_context(self.seed_graph if use_graph else None):
+            with torch.profiler.record_function("DFLY_PD_SEED_GRAPH" if use_graph else "DFLY_PD_SEED_EAGER"):
+                result = self.target_worker.forward_batch_generation(
+                    batch, capture_hidden_mode=CaptureHiddenMode.LAST
+                )
         hidden = result.logits_output.hidden_states
         if hidden is None:
             raise RuntimeError(
@@ -219,6 +239,11 @@ class DFlyWorkerV2(BaseSpecWorker):
             hidden=hidden[:bs],
             topk=self._topk_capture[:, :bs],
         )
+        if lease is not None:
+            if hidden.is_cuda:
+                self._seed_state_done = torch.cuda.Event()
+                self._seed_state_done.record()
+            self._seed_owners.publish(lease)
         result.logits_output.hidden_states = None
         bonus_tokens = result.next_token_ids
         new_seq_lens = batch.seq_lens
@@ -242,6 +267,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         return result
 
     def _forward_idle(self, batch, on_publish):
+        plan = getattr(self.model_runner, "dfly_phase_plan", None)
+        if plan is not None and plan.is_seed_graph:
+            return self._forward_seed_idle(batch, on_publish)
         if get_parallel().attn_dp_enabled:
             verify_input = DFlashVerifyInput(
                 draft_token=torch.empty((0,), dtype=torch.int64, device=self.device),
@@ -272,7 +300,38 @@ class DFlyWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
+    def _forward_seed_idle(self, batch, on_publish):
+        from .seed_graph import seed_graph_context
+
+        batch.spec_info = None
+        forward_batch = ForwardBatch.init_new(
+            batch, self.model_runner, capture_hidden_mode=CaptureHiddenMode.LAST,
+            return_hidden_states_before_norm=False,
+        )
+        with seed_graph_context(self.seed_graph):
+            with torch.profiler.record_function("DFLY_PD_SEED_IDLE"):
+                target = self.target_worker.forward_batch_generation(
+                    batch=None, forward_batch=forward_batch, is_verify=True
+                )
+        next_input = make_draft_input_v2(
+            bonus_tokens=torch.empty((0,), dtype=torch.int64, device=self.device),
+            new_seq_lens=torch.empty((0,), dtype=torch.int64, device=self.device),
+        )
+        if on_publish is not None:
+            on_publish(next_input.new_seq_lens)
+        return GenerationBatchResult(
+            logits_output=None, next_token_ids=next_input.bonus_tokens,
+            accept_lens=torch.empty((0,), dtype=torch.int32, device=self.device),
+            next_draft_input=next_input, new_seq_lens=next_input.new_seq_lens,
+            speculative_num_draft_tokens=1, speculative_output_stride=1,
+            num_non_draft_tokens_per_req=1, can_run_cuda_graph=target.can_run_cuda_graph,
+        )
+
     def _forward_decode(self, batch: ScheduleBatch, on_publish):
+        if getattr(self.model_runner, "dfly_seed_phase_enabled", False):
+            self._seed_owners.require_ready(self._state_owners(batch))
+            if self._seed_state_done is not None:
+                self._seed_state_done.wait(torch.cuda.current_stream())
         draft_input = batch.spec_info
         if not isinstance(draft_input, DFlashDraftInputV2):
             raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch")

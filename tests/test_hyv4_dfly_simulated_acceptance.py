@@ -138,6 +138,7 @@ class SimulationTests(unittest.TestCase):
                 def __add__(self, value): return torch.tensor([10, 20]) + value
             batch.seq_lens = Lenses()
             obj = NS(
+                model_runner=NS(dfly_seed_phase_enabled=False),
                 block_size=7, device="cpu", _simulate_acceptance=(4., "match-expected", mode),
                 _prepare_verify=lambda *args: object(),
                 target_worker=NS(forward_batch_generation=lambda **kwargs: NS(

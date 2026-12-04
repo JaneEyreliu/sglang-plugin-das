@@ -121,6 +121,7 @@ class VerifyMetadataTests(unittest.TestCase):
             return NS(logits_output=NS(hidden_states=torch.ones(1, 3)),
                       next_token_ids=torch.tensor([12]))
         obj = NS(device="cpu", target_worker=NS(forward_batch_generation=target),
+                 model_runner=NS(), seed_graph=None,
                  state=NS(write=lambda **kwargs: seen.append(kwargs)),
                  _topk_capture=torch.ones(1, 1, 2))
         scope = dict(torch=torch, CaptureHiddenMode=NS(LAST="last"),
@@ -220,6 +221,7 @@ class VerifyMetadataTests(unittest.TestCase):
                 def prepare_for_verify(self, batch, target):
                     return self.forward, allowed
             obj = NS(device="cpu", block_size=7,
+                     model_runner=NS(),
                      _target_worker=NS(forward_batch_generation=lambda **kw: calls.append(kw)))
             scope = dict(torch=torch,
                          get_parallel=lambda: NS(attn_dp_enabled=True), DFlashVerifyInput=Verify,

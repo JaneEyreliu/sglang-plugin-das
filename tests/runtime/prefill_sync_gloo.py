@@ -28,7 +28,7 @@ def main():
                 obj.all_gather(device='cpu',group=dist.group.WORLD,use_all_reduce=reduce)
                 expected=tokens if cp==1 else [8,5]
                 assert obj.global_num_tokens==expected and obj.global_cp_num_tokens==[0]*(4//cp)
-                assert not obj.can_run_prefill_cuda_graph and obj.tp0_info_cpu.shape==(4//cp,12)
+                assert not obj.can_run_prefill_cuda_graph and obj.tp0_info_cpu.shape==(4//cp,19)
                 results.append({'case':case,'global_tokens':obj.global_num_tokens,'cp_tokens':obj.global_cp_num_tokens,'shape':list(obj.tp0_info_cpu.shape),'prefill_vote':obj.can_run_prefill_cuda_graph})
         if rank!=0:
             local=torch.tensor([rank,rank+10],dtype=torch.int64);global_flat=torch.empty(6,dtype=torch.int64)

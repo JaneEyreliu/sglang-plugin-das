@@ -108,6 +108,9 @@ def next_pd_decode_batch(original, scheduler, running_batch):
 
     if get_spec().speculative_algorithm != "DFLY":
         return original(scheduler, running_batch=running_batch)
+    if getattr(scheduler.tp_worker.model_runner, "dfly_seed_phase_enabled", False):
+        from .seed_scheduler import next_seed_graph_batch
+        return next_seed_graph_batch(scheduler, running_batch)
     from sglang.srt.disaggregation.decode import NextBatchPlan, set_schedule_time_batch
 
     seed_batch = getattr(scheduler, "_hy4_dfly_seed_batch", None)
@@ -153,6 +156,16 @@ def next_pd_decode_batch(original, scheduler, running_batch):
     return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
 
+def select_seed_graph_runner(original, model_runner, forward_batch):
+    from .seed_graph import select_graph_runner
+    return select_graph_runner(original, model_runner, forward_batch)
+
+
+def finalize_seed_graphs(original, model_runner):
+    from .seed_graph import finalize_graphs
+    return finalize_graphs(original, model_runner)
+
+
 def register_hooks():
     global _registered
     if _registered:
@@ -170,4 +183,6 @@ def register_hooks():
     HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn._local_decode_cuda_graph_vote", local_decode_graph_vote, HookType.AROUND)
     HookRegistry.register("sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state.resolve_spec_aux_hidden_state_config", resolve_aux_hidden_state, HookType.AROUND)
     HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run", next_pd_decode_batch, HookType.AROUND)
+    HookRegistry.register("sglang.srt.model_executor.model_runner.ModelRunner.select_decode_graph_runner", select_seed_graph_runner, HookType.AROUND)
+    HookRegistry.register("sglang.srt.model_executor.model_runner.ModelRunner.finalize_additional_cuda_graphs", finalize_seed_graphs, HookType.AROUND)
     _registered = True
