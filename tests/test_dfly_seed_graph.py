@@ -20,13 +20,18 @@ class SeedPhaseTests(unittest.TestCase):
     def test_startup_automatically_captures_only_supported_pd_graphs(self):
         from hcu_sglang.speculative_dfly import seed_graph as module
 
-        for mode, arch, buckets, expected in (
-            ('decode', 'HYV4VLForConditionalGeneration', (1, 2, 4), True),
-            ('decode', 'HYV4VLForConditionalGeneration', (), False),
-            ('decode', 'HYV4FlashForConditionalGeneration', (1, 2, 4), False),
-            ('null', 'HYV4VLForConditionalGeneration', (1, 2, 4), False),
+        for mode, arch, buckets, missing, peer_missing, expected in (
+            ('decode', 'HYV4VLForConditionalGeneration', (1, 2, 4), (), (), True),
+            ('decode', 'HYV4VLForConditionalGeneration', (1, 2, 4),
+             ('DecodeCudaGraphRunner.capture_contract',), (), False),
+            ('decode', 'HYV4VLForConditionalGeneration', (1, 2, 4),
+             (), ('ModelRunner.select_decode_graph_runner',), False),
+            ('decode', 'HYV4VLForConditionalGeneration', (), (), (), False),
+            ('decode', 'HYV4FlashForConditionalGeneration', (1, 2, 4), (), (), False),
+            ('null', 'HYV4VLForConditionalGeneration', (1, 2, 4), (), (), False),
         ):
-            with self.subTest(mode=mode, arch=arch, buckets=buckets):
+            with self.subTest(mode=mode, arch=arch, buckets=buckets,
+                              missing=missing, peer_missing=peer_missing):
                 runner = SimpleNamespace(
                     decode_cuda_graph_runner=SimpleNamespace(capture_bs=buckets),
                     model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch])),
@@ -39,6 +44,8 @@ class SeedPhaseTests(unittest.TestCase):
                     attn_cp_size=1, dcp_size=1, tp_group=SimpleNamespace(cpu_group=object()))
                 def gather(output, contract, group):
                     output[:] = [contract] * len(output)
+                    if peer_missing:
+                        output[-1] = (*contract[:-1], peer_missing)
                 with ExitStack() as stack:
                     for name, value in (
                         ('get_parallel', lambda: parallel),
@@ -47,6 +54,7 @@ class SeedPhaseTests(unittest.TestCase):
                         ('envs', SimpleNamespace(SGLANG_SCHEDULER_SKIP_ALL_GATHER=SimpleNamespace(get=lambda: False))),
                     ):
                         stack.enter_context(patch.object(module, name, value))
+                    stack.enter_context(patch.object(module, 'missing_core_apis', return_value=missing))
                     stack.enter_context(patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(gcnArchName='gfx938')))
                     stack.enter_context(patch.object(torch.cuda, 'synchronize'))
                     stack.enter_context(patch.object(torch.cuda, 'memory_allocated', return_value=0))

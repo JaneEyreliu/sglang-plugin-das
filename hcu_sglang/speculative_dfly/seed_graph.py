@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import logging
 import time
 from contextvars import ContextVar
@@ -123,6 +124,27 @@ class DFlySeedGraphRunner(DecodeCudaGraphRunner):
         return plan.bucket
 
 
+def missing_core_apis(model_runner):
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.model_executor.model_runner import ModelRunnerOutput
+
+    required = (
+        ("DecodeCudaGraphRunner.capture_contract",
+         "capture_contract" in inspect.signature(DecodeCudaGraphRunner.__init__).parameters),
+        ("DecodeCudaGraphRunner.replay_batch_size",
+         callable(getattr(DecodeCudaGraphRunner, "replay_batch_size", None))),
+        ("ModelRunner.select_decode_graph_runner",
+         callable(getattr(model_runner, "select_decode_graph_runner", None))),
+        ("ModelRunner.finalize_additional_cuda_graphs",
+         callable(getattr(model_runner, "finalize_additional_cuda_graphs", None))),
+        ("ModelRunnerOutput.graph_batch_size",
+         "graph_batch_size" in ModelRunnerOutput.__dataclass_fields__),
+        ("Scheduler.update_running_batch(prepare_decode_inputs=...)",
+         "prepare_decode_inputs" in inspect.signature(Scheduler.update_running_batch).parameters),
+    )
+    return tuple(name for name, available in required if not available)
+
+
 def init_seed_graph(worker):
     parallel = get_parallel()
     model_runner = worker.model_runner
@@ -145,12 +167,23 @@ def init_seed_graph(worker):
         and model_runner.hisparse_coordinator is None
     )
     contract = (PROTOCOL, buckets, worker.block_size, supported)
+    missing = missing_core_apis(model_runner) if supported else ()
     contracts = [None] * torch.distributed.get_world_size(parallel.tp_group.cpu_group)
-    torch.distributed.all_gather_object(contracts, contract, group=parallel.tp_group.cpu_group)
-    if any(item != contract for item in contracts):
+    torch.distributed.all_gather_object(
+        contracts, (*contract, missing), group=parallel.tp_group.cpu_group
+    )
+    if any(item[:-1] != contract for item in contracts):
         raise ValueError("DFLY seed graph protocol/buckets/width/capability disagree across TP/DP ranks")
     if not supported:
         logger.warning("DFLY seed graph unsupported configuration; retaining legacy path")
+        return
+    missing = sorted({api for item in contracts for api in item[-1]})
+    if missing:
+        logger.warning(
+            "DFLY seed graph unavailable; using legacy PD seed path. "
+            "Missing SGLang core APIs: %s",
+            ", ".join(missing),
+        )
         return
     model_runner.dfly_seed_phase_enabled = True
     torch.cuda.synchronize()
