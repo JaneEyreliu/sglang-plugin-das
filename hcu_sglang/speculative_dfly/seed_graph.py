@@ -151,10 +151,12 @@ def init_seed_graph(worker):
     model_runner.dfly_seed_phase_enabled = False
     if get_disagg().disaggregation_mode != "decode":
         return
+    transfer_seed = envs.SGLANG_HY4_DFLY_PD_SEED.get()
     verify = model_runner.decode_cuda_graph_runner
     buckets = tuple(b for b in BUCKETS if b in getattr(verify, "capture_bs", ()))
     supported = (
-        model_runner.model_config.hf_config.architectures == ["HYV4VLForConditionalGeneration"]
+        not transfer_seed
+        and model_runner.model_config.hf_config.architectures == ["HYV4VLForConditionalGeneration"]
         and parallel.attn_dp_size == 8 and parallel.ep_size == 8
         and parallel.pp_size == parallel.attn_cp_size == parallel.dcp_size == 1
         and worker.block_size in (4, 7) and bool(buckets)
@@ -166,14 +168,21 @@ def init_seed_graph(worker):
         and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
         and model_runner.hisparse_coordinator is None
     )
-    contract = (PROTOCOL, buckets, worker.block_size, supported)
+    contract = (PROTOCOL, buckets, worker.block_size, supported, transfer_seed)
     missing = missing_core_apis(model_runner) if supported else ()
     contracts = [None] * torch.distributed.get_world_size(parallel.tp_group.cpu_group)
     torch.distributed.all_gather_object(
         contracts, (*contract, missing), group=parallel.tp_group.cpu_group
     )
+    if any(item[-2] != transfer_seed for item in contracts):
+        raise ValueError("SGLANG_HY4_DFLY_PD_SEED must match across DFLY decode TP/DP ranks")
     if any(item[:-1] != contract for item in contracts):
         raise ValueError("DFLY seed graph protocol/buckets/width/capability disagree across TP/DP ranks")
+    if transfer_seed:
+        # The legacy admission branch consumes the transferred prompt state
+        # and runs one eager seed step for batches without a usable seed.
+        logger.info("DFLY PD seed mode: P-to-D transfer; eager fallback for missing seeds")
+        return
     if not supported:
         logger.warning("DFLY seed graph unsupported configuration; retaining legacy path")
         return

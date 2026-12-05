@@ -182,10 +182,19 @@ def forward_batch_generation(
         )
 
 
-def around_generation(original, self, *args, **kwargs):
+def around_generation(original, self, batch, *args, **kwargs):
     if not is_hcu():
-        return original(self, *args, **kwargs)
-    return forward_batch_generation(self, *args, **kwargs)
+        return original(self, batch, *args, **kwargs)
+    if (
+        batch is not None
+        and batch.forward_mode.is_extend()
+        and N.envs.SGLANG_HY4_DFLY_PD_SEED.get()
+    ):
+        # This HCU path replaces the native call and bypasses inner AROUND hooks.
+        from hcu_sglang.speculative_dfly.pd_seed import capture_prefill_seed
+
+        return capture_prefill_seed(forward_batch_generation, self, batch, *args, **kwargs)
+    return forward_batch_generation(self, batch, *args, **kwargs)
 
 
 def register_hooks():

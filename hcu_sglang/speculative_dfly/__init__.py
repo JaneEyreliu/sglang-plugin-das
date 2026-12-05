@@ -128,6 +128,15 @@ def next_pd_decode_batch(original, scheduler, running_batch):
             scheduler.batch_result_processor.process_batch_result_prebuilt(new_batch)
             new_batch.filter_batch()
             if not new_batch.is_empty():
+                # Keep the existing seed path for a batch with any missing seed,
+                # or while the running batch itself has not been seeded yet.
+                metadata = getattr(scheduler, "disagg_metadata_buffers", None)
+                if getattr(metadata, "dfly_pd_seed", None) is not None and (
+                    running_batch.is_empty() or running_batch.spec_info is not None
+                ):
+                    from .pd_seed import initialize_decode_batch
+
+                    initialize_decode_batch(scheduler, new_batch)
                 if running_batch.is_empty():
                     running_batch = new_batch
                     if scheduler.enable_hisparse:
@@ -170,8 +179,16 @@ def register_hooks():
     global _registered
     if _registered:
         return
+    from sglang.srt.environ import envs
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from .sampling import build_target_probs
+
+    if envs.SGLANG_HY4_DFLY_PD_SEED.get():
+        from .pd_seed import send_aux, send_aux_tcp
+
+        manager = "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager."
+        HookRegistry.register(manager + "send_aux", send_aux, HookType.AROUND)
+        HookRegistry.register(manager + "send_aux_tcp", send_aux_tcp, HookType.AROUND)
 
     @SpeculativeAlgorithm.register("DFLY", supports_overlap=True, spec_class=DFlyAlgorithm)
     def worker_factory(server_args):

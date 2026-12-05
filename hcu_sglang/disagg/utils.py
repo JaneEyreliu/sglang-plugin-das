@@ -339,6 +339,7 @@ class MetadataBuffers:
         pd_hidden_pool_size: int = 0,
         pd_hidden_size: int = 0,
         pd_hidden_device: str = "cpu",
+        dfly_pd_seed_shape: Optional[Tuple[int, int, int]] = None,
     ):
         self.custom_mem_pool = custom_mem_pool
         self.output_dsa_topk_indices_dim = output_dsa_topk_indices_dim
@@ -431,6 +432,16 @@ class MetadataBuffers:
                 (size, 8), dtype=bootstrap_room_dtype, device=device
             )
 
+        self.dfly_pd_seed_shape = dfly_pd_seed_shape if device == "cpu" else None
+        self.dfly_pd_seed = None
+        if self.dfly_pd_seed_shape is not None:
+            from hcu_sglang.speculative_dfly.pd_seed import seed_row_bytes
+
+            self.dfly_pd_seed = torch.zeros(
+                (size, seed_row_bytes(self.dfly_pd_seed_shape)), dtype=torch.uint8,
+                device=device,
+            )
+
         self.kv_checksum: torch.Tensor | None = None
         if kv_checksum_enabled:
             with (
@@ -471,6 +482,8 @@ class MetadataBuffers:
         bufs.append(self.bootstrap_room)
         if self.kv_checksum is not None:
             bufs.append(self.kv_checksum)
+        if self.dfly_pd_seed is not None:
+            bufs.append(self.dfly_pd_seed)
         bufs = [buf for buf in bufs if buf is not None]
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
@@ -598,6 +611,10 @@ class MetadataBuffers:
                     )
                 else:
                     self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
+        if self.dfly_pd_seed is not None:
+            from hcu_sglang.speculative_dfly.pd_seed import write_seed
+
+            write_seed(self.dfly_pd_seed[req.metadata_buffer_index], self.dfly_pd_seed_shape, req)
         # Store bootstrap_room for validation on decode side
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0

@@ -51,7 +51,10 @@ class SeedPhaseTests(unittest.TestCase):
                         ('get_parallel', lambda: parallel),
                         ('get_disagg', lambda: SimpleNamespace(disaggregation_mode=mode)),
                         ('get_exec', lambda: SimpleNamespace(overlap=SimpleNamespace(enable_two_batch_overlap=False), graph=SimpleNamespace(disable_cuda_graph_padding=False))),
-                        ('envs', SimpleNamespace(SGLANG_SCHEDULER_SKIP_ALL_GATHER=SimpleNamespace(get=lambda: False))),
+                        ('envs', SimpleNamespace(
+                            SGLANG_SCHEDULER_SKIP_ALL_GATHER=SimpleNamespace(get=lambda: False),
+                            SGLANG_HY4_DFLY_PD_SEED=SimpleNamespace(get=lambda: False),
+                        )),
                     ):
                         stack.enter_context(patch.object(module, name, value))
                     stack.enter_context(patch.object(module, 'missing_core_apis', return_value=missing))
@@ -68,6 +71,37 @@ class SeedPhaseTests(unittest.TestCase):
                     self.assertIs(runner.dfly_seed_graph_runner, capture.return_value)
                 else:
                     capture.assert_not_called()
+
+    def test_transfer_mode_skips_seed_graph_and_requires_rank_agreement(self):
+        from hcu_sglang.speculative_dfly import seed_graph as module
+
+        runner = SimpleNamespace(decode_cuda_graph_runner=SimpleNamespace(capture_bs=(1, 2, 4)))
+        worker = SimpleNamespace(model_runner=runner, block_size=7)
+        envs = SimpleNamespace(SGLANG_HY4_DFLY_PD_SEED=SimpleNamespace(get=lambda: True))
+        parallel = SimpleNamespace(tp_group=SimpleNamespace(cpu_group=object()))
+
+        for peer_transfer_seed in (True, False):
+            with self.subTest(peer_transfer_seed=peer_transfer_seed), ExitStack() as stack:
+                def gather(output, contract, group):
+                    output[:] = [contract, (*contract[:-2], peer_transfer_seed, contract[-1])]
+
+                stack.enter_context(patch.object(module, 'envs', envs))
+                stack.enter_context(patch.object(module, 'get_parallel', return_value=parallel))
+                stack.enter_context(patch.object(
+                    module, 'get_disagg', return_value=SimpleNamespace(disaggregation_mode='decode')
+                ))
+                stack.enter_context(patch.object(torch.distributed, 'get_world_size', return_value=2))
+                stack.enter_context(patch.object(torch.distributed, 'all_gather_object', side_effect=gather))
+                capture = stack.enter_context(patch.object(module, 'DFlySeedGraphRunner'))
+                core_check = stack.enter_context(patch.object(module, 'missing_core_apis'))
+                if peer_transfer_seed:
+                    module.init_seed_graph(worker)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'SGLANG_HY4_DFLY_PD_SEED'):
+                        module.init_seed_graph(worker)
+                self.assertFalse(runner.dfly_seed_phase_enabled)
+                capture.assert_not_called()
+                core_check.assert_not_called()
 
     def test_single_seed_holds_other_verify_ranks(self):
         data = rows([0, 0, 1, 0, 0, 0, 0, 0], [4] * 8)

@@ -804,6 +804,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
             self.metadata_buffers.get_buf_infos()
         )
+        kv_args.dfly_pd_seed_shape = getattr(self.metadata_buffers, "dfly_pd_seed_shape", None)
 
         setup_state_kv_args(
             kv_args,
@@ -2440,6 +2441,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.req_to_metadata_buffer_idx_allocator.alloc()
         )
         assert decode_req.metadata_buffer_index is not None
+        seed_buffers = getattr(self.metadata_buffers, "dfly_pd_seed", None)
+        if seed_buffers is not None:
+            from hcu_sglang.speculative_dfly.pd_seed import HEADER_BYTES
+
+            seed_buffers[decode_req.metadata_buffer_index, :HEADER_BYTES].zero_()
         page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
         if (
             metadata_kwargs.get("destination") != KVTransferDestination.HOST
@@ -3498,6 +3504,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         else:
             committed_output_id = output_id[0].item()
         decode_req.req.output_ids.append(committed_output_id)
+        seed_buffers = getattr(self.metadata_buffers, "dfly_pd_seed", None)
+        if seed_buffers is not None:
+            decode_req.req._hy4_dfly_pd_seed = None
+        if (
+            seed_buffers is not None
+            and not decode_req.is_rebootstrap
+            and not _is_fake_transfer(decode_req.req)
+        ):
+            from hcu_sglang.speculative_dfly.pd_seed import read_seed
+
+            decode_req.req._hy4_dfly_pd_seed = read_seed(
+                seed_buffers[idx],
+                self.metadata_buffers.dfly_pd_seed_shape,
+                decode_req.req,
+            )
         if not replayed_boundary:
             # The handoff token is generated on the prefill worker, so it does
             # not pass through the decode worker's normal batch-result path.

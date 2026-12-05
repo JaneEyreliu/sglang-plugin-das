@@ -636,6 +636,7 @@ class HYV4Attention(DeepseekV2AttentionMLA):
             logger.info("HYV4 MLA output gate backend: %s", self._gate_backend)
         # A DFly worker sets this on its target index layers.
         self.dfly_topk_capture = None
+        self.capture_pd_seed = envs.SGLANG_HY4_DFLY_PD_SEED.get()
         self.post_proj_norm = (
             RMSNorm(config.hidden_size, config.rms_norm_eps)
             if attn_post_proj_norm
@@ -812,6 +813,10 @@ class HYV4Attention(DeepseekV2AttentionMLA):
         # Output keeps top-k only for a sharing successor; record the producer's rows.
         if self.dfly_topk_capture is not None:
             self.dfly_topk_capture.record(self.layer_id, topk_indices, forward_batch)
+        if self.capture_pd_seed and forward_batch.forward_mode.is_extend_without_speculative():
+            from hcu_sglang.speculative_dfly.pd_seed import capture_prefill_topk
+
+            capture_prefill_topk(self.layer_id, topk_indices, forward_batch)
         return super().forward_absorb_core(
             q_pe,
             k_pe,
