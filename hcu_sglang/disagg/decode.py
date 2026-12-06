@@ -136,6 +136,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
 from hcu_sglang.utils.detection import is_hcu
@@ -154,6 +155,60 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+
+
+def _prepare_dfly_prebuilt(batch: ScheduleBatch) -> None:
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+    batch.forward_mode = ForwardMode.PREBUILT
+    reqs = batch.reqs
+    indices = [req.kv.req_pool_idx for req in reqs]
+    seq_lens = [len(req.origin_input_ids) + max(0, len(req.output_ids) - 1) for req in reqs]
+    prefix_lens = [req.prefix_len for req in reqs]
+    extend_lens = [req.extend_len for req in reqs]
+    total = sum(extend_lens)
+
+    out_cache_loc = torch.empty(total, dtype=torch.int64, device=batch.device)
+    offset = 0
+    for req, index, seq_len, prefix_len, extend_len in zip(
+        reqs, indices, seq_lens, prefix_lens, extend_lens, strict=True
+    ):
+        out_cache_loc[offset : offset + extend_len] = (
+            batch.req_to_token_pool.req_to_token[index, prefix_len : prefix_len + extend_len]
+        )
+        offset += extend_len
+        if not req.output_ids:
+            assert seq_len - prefix_len == extend_len, (seq_len, prefix_len, extend_len)
+        if not req.retracted_stain:
+            delta = max(0, prefix_len - req.already_computed)
+            req.cached_tokens += delta
+            req.cached_tokens_device += delta
+            req.already_computed = seq_len
+        req.is_retracted = False
+        if getattr(req, "pd_rebootstrap_in_progress", False):
+            req.pd_rebootstrap_in_progress = False
+
+    # The schedule stream may still be waiting on the preceding VERIFY. Keep
+    # the CPU free to publish the radix checkpoint while these copies queue.
+    batch.req_pool_indices = async_h2d(indices, dtype=torch.int64, device=batch.device)
+    batch.seq_lens = async_h2d(seq_lens, dtype=torch.int64, device=batch.device)
+    batch.orig_seq_lens = async_h2d(seq_lens, dtype=torch.int32, device=batch.device)
+    batch.req_pool_indices_cpu = torch.tensor(indices, dtype=torch.int64)
+    batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+    batch.input_ids = None
+    batch.out_cache_loc = out_cache_loc
+    batch.seq_lens_sum = sum(seq_lens)
+    batch.extend_num_tokens = total
+    batch.prefix_lens = prefix_lens
+    batch.extend_lens = extend_lens
+    batch.extend_logprob_start_lens = None
+    batch.extend_input_logprob_token_ids = None
+    batch.multimodal_inputs = [req.multimodal_inputs for req in reqs]
+    if batch.return_logprob:
+        batch.top_logprobs_nums = [req.logprob.top_logprobs_num for req in reqs]
+        batch.token_ids_logprobs = [req.logprob.token_ids_logprobs for req in reqs]
+    batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, batch.model_config.vocab_size)
 
 
 def _matches_abort_rid(recv_req, rid: str) -> bool:
@@ -4373,8 +4428,12 @@ class SchedulerDisaggregationDecodeMixin:
             self.spec_algorithm,
         )
 
-        # construct fake completed prefill
-        new_batch.prepare_for_prebuilt()
+        # Construct fake completed prefill. A synchronous metadata H2D would
+        # make the radix checkpoint wait on the previous VERIFY on the host.
+        if self.enable_overlap and get_spec().speculative_algorithm == "DFLY":
+            _prepare_dfly_prebuilt(new_batch)
+        else:
+            new_batch.prepare_for_prebuilt()
         if self.enable_overlap:
             # A finished request can still have one redundant forward in flight.
             # Drain it before a prebuilt request seeds a potentially reused row.

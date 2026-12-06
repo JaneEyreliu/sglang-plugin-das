@@ -132,7 +132,7 @@ class VerifyMetadataTests(unittest.TestCase):
         self.assertEqual(result.accept_lens.tolist(), [1])
         self.assertEqual(result.new_seq_lens.tolist(), [10])
 
-    def test_restore_on_success_and_planning_failure(self):
+    def test_verify_defers_graph_loading_and_restores_cpu_lengths(self):
         for fail in (False, True):
             for cpu_lengths in (None, torch.tensor([10, 20])):
                 with self.subTest(fail=fail, cpu_lengths=cpu_lengths):
@@ -146,25 +146,37 @@ class VerifyMetadataTests(unittest.TestCase):
                     class Verify:
                         def __init__(self, **kwargs):
                             seen.append(kwargs)
+                            self.__dict__.update(kwargs, kv_loc_plan=None, kv_loc_cols=None)
                         def prepare_for_verify(self, incoming, target):
-                            self_outer.assertEqual(incoming.seq_lens_cpu.tolist(), [17, 27])
-                            self_outer.assertEqual(incoming.seq_lens_sum, 44)
-                            if fail:
-                                raise RuntimeError("planning failed")
-                            return output, True
-                    self_outer = self
+                            raise AssertionError("graph inputs were loaded before replay")
+                    def init_new(incoming, runner, **kwargs):
+                        self.assertEqual(incoming.seq_lens_cpu.tolist(), [17, 27])
+                        self.assertEqual(incoming.seq_lens_sum, 44)
+                        if fail:
+                            raise RuntimeError("initialization failed")
+                        return output
                     obj = NS(block_size=7, device="cpu", dfly_config=NS(mask_token_id=0),
                              _block_offsets=torch.arange(7), target_worker=NS(model_runner=NS(decode_cuda_graph_runner=object())),
                              model_runner=NS(req_to_token_pool=NS(req_to_token=None)))
                     scope = dict(torch=torch, DFlashVerifyInput=Verify,
                                  CaptureHiddenMode=NS(FULL="full"),
+                                 ForwardBatch=NS(init_new=init_new),
                                  assign_extend_cache_locs_func=lambda **kw: torch.arange(14))
                     fn = extract("hcu_sglang/speculative_dfly/worker.py", "DFlyWorkerV2", "_prepare_verify", scope)
-                    if fail:
-                        with self.assertRaisesRegex(RuntimeError, "planning failed"):
-                            fn(obj, batch, draft)
-                    else:
-                        self.assertIs(fn(obj, batch, draft), output)
+                    modules = {}
+                    for name, attrs in {
+                        "sglang.srt.model_executor.forward_batch_info": dict(ForwardMode=NS(TARGET_VERIFY="verify")),
+                        "sglang.srt.speculative.spec_utils": dict(prepare_mamba_track_for_verify=lambda _: None),
+                    }.items():
+                        module = types.ModuleType(name)
+                        module.__dict__.update(attrs)
+                        modules[name] = module
+                    with patch.dict(sys.modules, modules):
+                        if fail:
+                            with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+                                fn(obj, batch, draft)
+                        else:
+                            self.assertIs(fn(obj, batch, draft), output)
                     self.assertIs(batch.seq_lens_cpu, cpu_lengths)
                     self.assertEqual(batch.seq_lens_sum, original_sum)
                     self.assertEqual(seen[0]["draft_token"].view(2, 7)[:, 0].tolist(), [11, 22])

@@ -412,27 +412,23 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
         try:
-            runner = self.target_worker.model_runner
-            if runner.decode_cuda_graph_runner is None:
-                from sglang.srt.model_executor.forward_batch_info import ForwardMode
-                from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify
+            from sglang.srt.model_executor.forward_batch_info import ForwardMode
+            from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify
 
-                batch.input_ids = verify_input.draft_token
-                batch.spec_info = verify_input
-                batch.forward_mode = ForwardMode.TARGET_VERIFY
-                prepare_mamba_track_for_verify(batch)
-                verify_forward_batch = ForwardBatch.init_new(
-                    batch,
-                    runner,
-                    capture_hidden_mode=verify_input.capture_hidden_mode,
-                    return_hidden_states_before_norm=False,
-                    kv_loc_plan=verify_input.kv_loc_plan,
-                    write_cols=verify_input.kv_loc_cols,
-                )
-            else:
-                verify_forward_batch, _ = verify_input.prepare_for_verify(
-                    batch, self.target_worker
-                )
+            batch.input_ids = verify_input.draft_token
+            batch.spec_info = verify_input
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            prepare_mamba_track_for_verify(batch)
+            # The target runner owns graph load_batch and eager metadata init.
+            # Preloading here stages the same graph inputs again at replay.
+            verify_forward_batch = ForwardBatch.init_new(
+                batch,
+                self.target_worker.model_runner,
+                capture_hidden_mode=verify_input.capture_hidden_mode,
+                return_hidden_states_before_norm=False,
+                kv_loc_plan=verify_input.kv_loc_plan,
+                write_cols=verify_input.kv_loc_cols,
+            )
         finally:
             batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
