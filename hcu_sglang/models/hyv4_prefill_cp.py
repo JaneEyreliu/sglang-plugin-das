@@ -133,6 +133,53 @@ def adapt_model_resolution(original):
     )
 
 
+@lru_cache(maxsize=1)
+def _hip_arch_guard_bypass(original):
+    """Disable upstream's "Prefill CP on HIP is only supported for
+    DeepseekV4ForCausalLM" gate for the HCU HYV4 family.
+
+    HCU runs its own HYV4 / HY4-Flash prefill-CP implementation, so the
+    DeepSeek-V4-only HIP gate does not apply. Only neutralises the arch
+    test; every other step of ``handle_context_parallelism`` still runs.
+    """
+    tree = ast.parse(dedent(getsource(original)))
+    definition, = tree.body
+    definition.decorator_list = []
+    guards = [
+        node for node in ast.walk(definition)
+        if isinstance(node, ast.If)
+        and "is_hip" in ast.unparse(node.test)
+        and len(node.body) == 1
+        and isinstance(node.body[0], ast.Raise)
+        and "Prefill CP on HIP is only supported for" in ast.unparse(node.body[0])
+    ]
+    if len(guards) != 1:
+        raise RuntimeError("Official HIP prefill CP arch gate has changed")
+    guards[0].test = ast.copy_location(ast.Constant(value=False), guards[0].test)
+    scope = dict(original.__globals__)
+    exec(compile(ast.fix_missing_locations(tree), original.__code__.co_filename, "exec"), scope)
+    return scope[original.__name__]
+
+
+def _install_cp_gate_bypass():
+    """Patch in place: pipeline.py imports the hook by value, so rewriting the
+    module attribute after that import would not be seen."""
+    import sys
+
+    parallel_hook = sys.modules.get("sglang.srt.arg_groups.parallel_hook")
+    if parallel_hook is None:
+        try:
+            from sglang.srt.arg_groups import parallel_hook
+        except ImportError:
+            return
+
+    hook = getattr(parallel_hook, "handle_context_parallelism", None)
+    if hook is None or getattr(hook, "_HCU_CP_GATE_BYPASS", False):
+        return
+    hook.__code__ = _hip_arch_guard_bypass(hook).__code__
+    hook._HCU_CP_GATE_BYPASS = True
+
+
 def adapt_if_requested(original, server_args, *, model_arch):
     from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 
@@ -146,6 +193,7 @@ def adapt_if_requested(original, server_args, *, model_arch):
         _validate_profile(cfg, model_config_of(server_args).hf_config)
     else:
         return original
+    _install_cp_gate_bypass()
     resolve_model = adapt_model_resolution(original)
 
     # HYV4 shards at the strategy-based runner boundary. The legacy HCU CP
