@@ -20,6 +20,7 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous, pack_int_lists
 from sglang.srt.runtime_context import get_memory
 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import match_transfer_entries
+from .protocol import DFLY_PD_SEED_REGISTRATION
 from .protocol import (StateType, TransferInfo, KVArgsRegisterInfo, pack_string_list,
     pack_state_types, encode_v4_transfer_metadata, resolve_state_component_dst_index)
 
@@ -838,12 +839,19 @@ def await_transfer_futures(self, futures) -> int:
 
 
 def register_kv_args(self) -> bool:
+    from hcu_sglang.speculative_dfly.pd_seed import wire_descriptor
+
+    seed = wire_descriptor(self.kv_mgr.kv_args)
+    aux_ptrs = self.kv_mgr.kv_args.aux_data_ptrs
+    if seed:
+        # Legacy P must see the unchanged positional aux ABI.
+        aux_ptrs = aux_ptrs[:-1]
     for bootstrap_info in self.bootstrap_infos:
         packed_kv_data_ptrs = b"".join(
             struct.pack("Q", ptr) for ptr in self.kv_mgr.kv_args.kv_data_ptrs
         )
         packed_aux_data_ptrs = b"".join(
-            struct.pack("Q", ptr) for ptr in self.kv_mgr.kv_args.aux_data_ptrs
+            struct.pack("Q", ptr) for ptr in aux_ptrs
         )
         packed_state_data_ptrs = pack_int_lists(
             self.kv_mgr.kv_args.state_data_ptrs, "Q"
@@ -926,7 +934,7 @@ def register_kv_args(self) -> bool:
                         packed_state_data_formats,
                         packed_state_types,
                         encode_v4_transfer_metadata(self.kv_mgr.kv_args),
-                    ]
+                    ] + ([DFLY_PD_SEED_REGISTRATION.pack(*seed)] if seed else [])
                 )
         except zmq.ZMQError:
             self.kv_mgr.record_failure(

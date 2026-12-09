@@ -528,6 +528,7 @@ class PrefillBootstrapQueue:
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
             self.metadata_buffers.get_buf_infos()
         )
+        kv_args.dfly_pd_seed_shape = getattr(self.metadata_buffers, "dfly_pd_seed_shape", None)
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
 
@@ -2085,6 +2086,9 @@ class SchedulerDisaggregationPrefillMixin:
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
+        dfly_seed = getattr(result, "_hy4_dfly_pd_seed", None)
+        if dfly_seed is not None:
+            dfly_seed[2].synchronize()
         if self.spec_algorithm.is_eagle() and draft_input is not None:
             draft_hidden_states_cpu = draft_input.hidden_states.to(
                 "cpu", non_blocking=False
@@ -2224,6 +2228,8 @@ class SchedulerDisaggregationPrefillMixin:
 
                 self.checkpoint_disagg_prefill(req)
                 self.disagg_prefill_inflight_queue.append(req)
+                if dfly_seed is not None:
+                    req._hy4_dfly_pd_seed = (dfly_seed[0][i], dfly_seed[1][i])
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
                     req.output_topk_index = draft_input.topk_index[i]

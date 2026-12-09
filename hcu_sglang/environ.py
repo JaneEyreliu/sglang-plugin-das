@@ -55,6 +55,7 @@ def apply_qwen36_serve_defaults() -> None:
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_HY4_DFLY_PD_SEED": (EnvBool, False),
     "SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),
     "SGLANG_HY4_IHC_BOUNDARY_FUSION": (EnvInt, 0),

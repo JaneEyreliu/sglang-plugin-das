@@ -168,6 +168,19 @@ def init_disaggregation(self):
 
     # The PD metadata wire schema must match on P and D even when only D
     # enables spec decoding; a seedless prefill writes the invalid sentinel.
+    from hcu_sglang.speculative_dfly.pd_seed import seed_shape
+
+    dfly_pd_seed_shape = seed_shape(
+        self.model_config,
+        self.disaggregation_mode.value,
+        self.transfer_backend.value,
+        native.get_spec().speculative_algorithm,
+    )
+    if dfly_pd_seed_shape is not None:
+        metadata_buffer_kwargs = {
+            **metadata_buffer_kwargs,
+            "dfly_pd_seed_shape": dfly_pd_seed_shape,
+        }
     output_dsa_topk_indices_dim = native.get_dsa_seed_metadata_dim(
         self.model_config.hf_config
     )

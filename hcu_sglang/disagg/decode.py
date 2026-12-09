@@ -167,6 +167,60 @@ if TYPE_CHECKING:
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 
+def _prepare_dfly_prebuilt(batch: ScheduleBatch) -> None:
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+    batch.forward_mode = ForwardMode.PREBUILT
+    reqs = batch.reqs
+    indices = [req.kv.req_pool_idx for req in reqs]
+    seq_lens = [len(req.origin_input_ids) + max(0, len(req.output_ids) - 1) for req in reqs]
+    prefix_lens = [req.prefix_len for req in reqs]
+    extend_lens = [req.extend_len for req in reqs]
+    total = sum(extend_lens)
+
+    out_cache_loc = torch.empty(total, dtype=torch.int64, device=batch.device)
+    offset = 0
+    for req, index, seq_len, prefix_len, extend_len in zip(
+        reqs, indices, seq_lens, prefix_lens, extend_lens, strict=True
+    ):
+        out_cache_loc[offset : offset + extend_len] = (
+            batch.req_to_token_pool.req_to_token[index, prefix_len : prefix_len + extend_len]
+        )
+        offset += extend_len
+        if not req.output_ids:
+            assert seq_len - prefix_len == extend_len, (seq_len, prefix_len, extend_len)
+        if not req.retracted_stain:
+            delta = max(0, prefix_len - req.already_computed)
+            req.cached_tokens += delta
+            req.cached_tokens_device += delta
+            req.already_computed = seq_len
+        req.is_retracted = False
+        if getattr(req, "pd_rebootstrap_in_progress", False):
+            req.pd_rebootstrap_in_progress = False
+
+    # The schedule stream may still be waiting on the preceding VERIFY. Keep
+    # the CPU free to publish the radix checkpoint while these copies queue.
+    batch.req_pool_indices = async_h2d(indices, dtype=torch.int64, device=batch.device)
+    batch.seq_lens = async_h2d(seq_lens, dtype=torch.int64, device=batch.device)
+    batch.orig_seq_lens = async_h2d(seq_lens, dtype=torch.int32, device=batch.device)
+    batch.req_pool_indices_cpu = torch.tensor(indices, dtype=torch.int64)
+    batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+    batch.input_ids = None
+    batch.out_cache_loc = out_cache_loc
+    batch.seq_lens_sum = sum(seq_lens)
+    batch.extend_num_tokens = total
+    batch.prefix_lens = prefix_lens
+    batch.extend_lens = extend_lens
+    batch.extend_logprob_start_lens = None
+    batch.extend_input_logprob_token_ids = None
+    batch.multimodal_inputs = [req.multimodal_inputs for req in reqs]
+    if batch.return_logprob:
+        batch.top_logprobs_nums = [req.logprob.top_logprobs_num for req in reqs]
+        batch.token_ids_logprobs = [req.logprob.token_ids_logprobs for req in reqs]
+    batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, batch.model_config.vocab_size)
+
+
 def _matches_abort_rid(recv_req, rid: str) -> bool:
     return bool(getattr(recv_req, "abort_all", False) or rid.startswith(recv_req.rid))
 
@@ -815,6 +869,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
             self.metadata_buffers.get_buf_infos()
         )
+        kv_args.dfly_pd_seed_shape = getattr(self.metadata_buffers, "dfly_pd_seed_shape", None)
 
         setup_state_kv_args(
             kv_args,
@@ -2466,6 +2521,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_metadata_buffer_idx_allocator.alloc()
             )
             assert decode_req.metadata_buffer_index is not None
+            seed_buffers = getattr(self.metadata_buffers, "dfly_pd_seed", None)
+            if seed_buffers is not None:
+                from hcu_sglang.speculative_dfly.pd_seed import HEADER_BYTES
+
+                seed_buffers[decode_req.metadata_buffer_index, :HEADER_BYTES].zero_()
         page_indices = _page_indices
         if page_indices is None:
             if _use_async_page_metadata(self, decode_req):
@@ -3541,6 +3601,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         else:
             committed_output_id = output_id[0].item()
         decode_req.req.output_ids.append(committed_output_id)
+        seed_buffers = getattr(self.metadata_buffers, "dfly_pd_seed", None)
+        if seed_buffers is not None:
+            decode_req.req._hy4_dfly_pd_seed = None
+        if (
+            seed_buffers is not None
+            and not decode_req.is_rebootstrap
+            and not _is_fake_transfer(decode_req.req)
+        ):
+            from hcu_sglang.speculative_dfly.pd_seed import read_seed
+
+            decode_req.req._hy4_dfly_pd_seed = read_seed(
+                seed_buffers[idx],
+                self.metadata_buffers.dfly_pd_seed_shape,
+                decode_req.req,
+            )
         if not replayed_boundary:
             # The handoff token is generated on the prefill worker, so it does
             # not pass through the decode worker's normal batch-result path.
@@ -4395,8 +4470,12 @@ class SchedulerDisaggregationDecodeMixin:
             self.spec_algorithm,
         )
 
-        # construct fake completed prefill
-        new_batch.prepare_for_prebuilt()
+        # Construct fake completed prefill. A synchronous metadata H2D would
+        # make the radix checkpoint wait on the previous VERIFY on the host.
+        if self.enable_overlap and get_spec().speculative_algorithm == "DFLY":
+            _prepare_dfly_prebuilt(new_batch)
+        else:
+            new_batch.prepare_for_prebuilt()
         if self.enable_overlap:
             # A finished request can still have one redundant forward in flight.
             # Drain it before a prebuilt request seeds a potentially reused row.

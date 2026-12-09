@@ -18,6 +18,9 @@ from sglang.srt.disaggregation.common.staging_handler import StagingRegisterInfo
 from sglang.srt.disaggregation.common.utils import pack_list_of_buffers, unpack_list_of_buffers, pack_int_lists, unpack_int_lists
 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import decode_v4_transfer_metadata, encode_v4_transfer_metadata
 
+# Optional field 23: address, row bytes, version, hidden size, layer count, top-k.
+DFLY_PD_SEED_REGISTRATION = struct.Struct("<6Q")
+
 class StateType(str, enum.Enum):
     MAMBA = "mamba"
     QSA_PENDING = "qsa_pending"
@@ -197,6 +200,8 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     staging: Optional[StagingRegisterInfo] = None
     v4_transfer_metadata: dict = dataclasses.field(default_factory=dict)
+    # Optional, independent of the positional metadata ABI.
+    dfly_pd_seed: tuple[int, ...] = ()
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -254,6 +259,11 @@ class KVArgsRegisterInfo:
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 14, slot_ids_index=18),
             v4_transfer_metadata=decode_v4_transfer_metadata(msg),
+            dfly_pd_seed=(
+                DFLY_PD_SEED_REGISTRATION.unpack(msg[23])
+                if len(msg) > 23 and len(msg[23]) == DFLY_PD_SEED_REGISTRATION.size
+                else ()
+            ),
         )
 
 

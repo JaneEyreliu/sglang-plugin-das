@@ -7,7 +7,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -30,6 +30,30 @@ def sender():
 
 
 class MetadataTests(unittest.TestCase):
+    def test_seed_header_initialized_once_and_payload_preserved(self):
+        event = NS(query=Mock(return_value=False))
+        pages = M.PendingPageIndices(torch.tensor([2, 5]), event)
+        seed = torch.full((16, 16), 255, dtype=torch.uint8)
+        recv = NS(send_metadata=Mock(), require_staging=False)
+        req = NS(rid='seed', bootstrap_room=123, finished_reason=None, time_stats=NS(set_decode_transfer_queue_entry_time=Mock()))
+        dr = NS(req=req, kv_receiver=recv, is_rebootstrap=False)
+        q = NS(req_to_metadata_buffer_idx_allocator=NS(alloc=Mock(return_value=9)), metadata_buffers=NS(dfly_pd_seed=seed), transfer_queue=NS(enable_staging=False, locally_aborted_rids=set()), _num_published_destinations=0)
+        fn = sender()
+        q._send_kv_metadata = lambda *a, **kw: fn(q, *a, **kw)
+        spec_metadata = {'seed_epoch': 7}
+        with patch.dict(sys.modules, {'hcu_sglang.speculative_dfly.pd_seed': NS(HEADER_BYTES=8)}), patch.object(M, 'enqueue_page_indices', return_value=pages):
+            q._send_kv_metadata(dr, torch.arange(128), 64, spec_metadata=spec_metadata)
+        self.assertTrue(torch.all(seed[9, :8] == 0))
+        self.assertTrue(torch.all(seed[9, 8:] == 255))
+        self.assertTrue(torch.all(seed[8] == 255))
+        seed[9, :8].fill_(42)
+        event.query.return_value = True
+        M.flush_pending_metadata(q)
+        self.assertTrue(torch.all(seed[9, :8] == 42))
+        self.assertIs(recv.send_metadata.call_args.kwargs['spec_metadata'], spec_metadata)
+        q.req_to_metadata_buffer_idx_allocator.alloc.assert_called_once()
+        recv.send_metadata.assert_called_once()
+
     def test_deferred_send_preserves_slot_and_counts_once(self):
         event = NS(query=Mock(return_value=False))
         pages = M.PendingPageIndices(torch.tensor([2, 5]), event)

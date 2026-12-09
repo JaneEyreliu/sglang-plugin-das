@@ -14,7 +14,7 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.disaggregation.base.conn import KVArgs
     from sglang.srt.disaggregation.mooncake import conn as upstream_mooncake
-    from . import protocol, common, mooncake, state, worker, validation
+    from . import protocol, common, mooncake, send_aux_cp_guard, state, worker, validation
     # Mutable runtime KVArgs, distinct from immutable ServerArgs input records.
     if not hasattr(KVArgs, "kv_layout"):
         KVArgs.kv_layout = None
@@ -50,6 +50,9 @@ def register_hooks():
     transport_mooncake.register_hooks()
     HookRegistry.register(
         manager + "transfer_worker", worker.transfer_worker, HookType.REPLACE
+    )
+    HookRegistry.register(
+        manager + "send_aux", send_aux_cp_guard.around_send_aux, HookType.AROUND
     )
     HookRegistry.register("sglang.srt.disaggregation.utils.setup_state_kv_args",
         state.around_setup_state_kv_args, HookType.AROUND)
