@@ -136,6 +136,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
 from hcu_sglang.utils.detection import is_hcu
@@ -148,6 +149,16 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_hcu = is_hcu()
+
+
+def _use_async_page_metadata(queue, decode_req):
+    return (
+        _is_hcu
+        and get_spec().speculative_algorithm == "DFLY"
+        and queue.transfer_backend == TransferBackend.MOONCAKE
+        and not queue.scheduler.enable_hisparse
+        and not _is_fake_transfer(decode_req.req)
+    )
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -2211,6 +2222,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # Mirror of prefill _dsa_pages_payload: the cached prefix keeps
                 # its own indexer rows, and rows still being restored by
                 # HiCache are not written until the restore commits.
+                if _use_async_page_metadata(self, decode_req):
+                    from hcu_sglang.disagg.metadata_copy import enqueue_page_indices
+
+                    return enqueue_page_indices(
+                        self.req_to_token_pool.req_to_token[
+                            decode_req.req.kv.req_pool_idx, total_prefix_len:seq_len
+                        ],
+                        self.token_to_kv_pool.page_size,
+                    )
                 return suffix_page_indices(
                     self.req_to_token_pool.req_to_token,
                     decode_req.req.kv.req_pool_idx,
@@ -2434,13 +2454,35 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return preallocated_reqs, failed_reqs
 
     def _send_kv_metadata(
-        self, decode_req, kv_indices, page_size, state_indices=None, **metadata_kwargs
+        self, decode_req, kv_indices, page_size, state_indices=None,
+        *, _page_indices=None, **metadata_kwargs
     ) -> None:
-        decode_req.metadata_buffer_index = (
-            self.req_to_metadata_buffer_idx_allocator.alloc()
+        from hcu_sglang.disagg.metadata_copy import (
+            enqueue_page_indices, metadata_ready, resolve_metadata,
         )
-        assert decode_req.metadata_buffer_index is not None
-        page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
+
+        if _page_indices is None:
+            decode_req.metadata_buffer_index = (
+                self.req_to_metadata_buffer_idx_allocator.alloc()
+            )
+            assert decode_req.metadata_buffer_index is not None
+        page_indices = _page_indices
+        if page_indices is None:
+            if _use_async_page_metadata(self, decode_req):
+                page_indices = enqueue_page_indices(kv_indices, page_size, np.int32)
+            else:
+                page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
+        if not metadata_ready(page_indices, state_indices):
+            if not hasattr(self, "_pending_page_metadata"):
+                self._pending_page_metadata = []
+            self._pending_page_metadata.append((
+                decode_req.kv_receiver, decode_req.req.bootstrap_room, decode_req,
+                page_size, page_indices, state_indices, metadata_kwargs,
+            ))
+            self._num_published_destinations += 1
+            decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+            return
+        page_indices, state_indices = resolve_metadata(page_indices, state_indices)
         if (
             metadata_kwargs.get("destination") != KVTransferDestination.HOST
             and self.transfer_queue.enable_staging
@@ -2463,7 +2505,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and get_disagg().disaggregation_decode_allocation_policy == "early"
         ):
             self._submit_prefill_recompute(decode_req)
-        self._num_published_destinations += 1
+        if _page_indices is None:
+            self._num_published_destinations += 1
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
@@ -4384,6 +4427,11 @@ class SchedulerDisaggregationDecodeMixin:
             # Resolve held releases every iteration (before the retraction/polling
             # gates below) so their timeouts fire under memory pressure.
             self.disagg_decode_transfer_queue.resolve_deferred_releases()
+
+            from hcu_sglang.disagg.metadata_copy import flush_pending_metadata
+
+            flush_pending_metadata(self.disagg_decode_prealloc_queue)
+
 
             # Try to resume retracted requests if there is enough space for another
             # `num_reserved_decode_tokens` decode steps.

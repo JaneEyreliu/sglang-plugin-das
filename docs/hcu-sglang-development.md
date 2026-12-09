@@ -6070,3 +6070,16 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 回执分别见 `${DEPLOY_ROOT}/runtime_env/experiments/20261204_active_rank_where/` 和
 `${DEPLOY_ROOT}/runtime_env/experiments/20261204_gloo_mask_w4_c32/`，Prof 原件在
 `${DEPLOY_ROOT}/prof_1204/04_gloo_mask/20261204_gloo_mask_w4_c32/`。
+
+## HY4 Decode 页号异步回传（2026-12-09）
+
+用途与范围：当前脚本基线上的 HCU DFLY/Mooncake Decode 页号回传，非 HiSparse、真实传输路径。本改动不调整启动脚本、同步后端或既有模型/EPLB 实现。
+
+- `disagg/metadata_copy.py` 在原 stream 上计算页号，将数据异步复制到 pinned host buffer，并用完成事件控制读取和 metadata 发布；GPU 中间张量通过 `record_stream` 保持生命周期。
+- `disagg/decode.py` 接入主 KV/DSA 页号及调度轮询。延迟发送保留首次分配的 metadata slot，接管计数只登记一次；取消、完成、receiver 或 bootstrap room 已变化的待发布项不再发送。
+- `tests/test_pd_metadata_copy.py` 覆盖页号类型/顺序/空输入、事件完成门控、slot/计数、取消/复用与启用条件，并包含 GPU 数据一致性用例。提交整理时重新执行定向测试和结构门禁，实际日志保存在实验目录；此前公共页号实现已有八卡组件一致性检查。
+- 当前代码基线没有 `pd_seed.py`，对应 seed H2D 补丁独立保留，不属于本提交。
+- 最初按旧 profiler 采集的 trace 虽含 GPU kernel，但后续发现 Graph kernel 覆盖不完整，不能用于量化真实 GPU 空泡。随后使用 profile-v2 和已核验的 HIP Graph 采集设置重新采集，rank0–7 均可解析，Marlin/DeepEP 及每轮 Graph kernel 覆盖通过，并确认异步页号路径命中。
+- 完整采集位于 `${DEPLOY_ROOT}/prof_1209/pagecopy_v2_aligned_20261209/`；同步后端对照位于 `${DEPLOY_ROOT}/prof_1209/sync_backend_ab_20261209/`。两种同步后端对照都保留本页号补丁，其差异不能归因为页号优化本身。未完成页号补丁开关的同条件端到端 A/B，不宣称模型加速比或完整模型精度验收通过。
+- 原有源码修改前按相邻备份保存。Prof 目录只保存原件，补丁、测试、启动与分析证据位于 `${DEPLOY_ROOT}/experiments/pd_copy_1209/`。本次独立 commit 不包含 Prof、实验脚本、备份文件及已有模型/EPLB 改动。
+- 导览已重建并通过 `tools/build_guide.py --check`。浏览器预览被本地文件 URL 协议策略拦截，实际渲染、交互与窄屏布局未验证，不将静态构建检查当作浏览器验收。
