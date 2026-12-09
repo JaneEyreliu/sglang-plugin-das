@@ -43,6 +43,9 @@ def flash_defaults(server_args, hf_config):
     dp_enabled = hyv4_dp.requested(cfg)
     if dp_enabled:
         hyv4_dp.validate_profile(cfg, flash=True)
+    from hcu_sglang.speculative_dfly import check_dfly_support
+
+    check_dfly_support(cfg, "HY4-Flash")
     unsupported = {
         "speculative decoding": cfg.speculative_algorithm not in (None, "DFLY"),
         "DCP": cfg.dcp_size > 1,
@@ -71,7 +74,10 @@ def register_hooks():
     register_dfly()
     from transformers import AutoConfig
     from .config import HYV4FlashConfig, HYV4FlashTextConfig
-    from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY
+    try:
+        from sglang.srt.hf_transformers.common import _CONFIG_REGISTRY
+    except ModuleNotFoundError:  # sglang < 0.5.22 kept it under srt.utils
+        from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.arg_groups.model_override_base import register_model_override_predicate
     from sglang.srt.server_args import ServerArgs

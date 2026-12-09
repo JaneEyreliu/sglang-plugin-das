@@ -398,12 +398,18 @@ RetractionBackup = _NATIVE.RetractionBackup
 kv_to_page_indices = _NATIVE.kv_to_page_indices
 kv_to_page_num = _NATIVE.kv_to_page_num
 page_align_floor = _NATIVE.page_align_floor
-coalesce_ranges = _NATIVE.coalesce_ranges
+try:
+    from sglang.srt.mem_cache.kv.advance import coalesce_ranges
+except ModuleNotFoundError:  # sglang < 0.5.22
+    coalesce_ranges = _NATIVE.coalesce_ranges
 free_kv_row_segments = _NATIVE.free_kv_row_segments
 touch_waiting_prefix = _NATIVE.touch_waiting_prefix
 evict_from_tree_cache = _NATIVE.evict_from_tree_cache
 _evict_until_allocatable = _NATIVE._evict_until_allocatable
-dsv4_needs_rebootstrap = _NATIVE.dsv4_needs_rebootstrap
+# 上游 0.5.22 把 dsv4_needs_rebootstrap 改名为 retraction_needs_rebootstrap
+dsv4_needs_rebootstrap = getattr(
+    _NATIVE, "retraction_needs_rebootstrap", None
+) or _NATIVE.dsv4_needs_rebootstrap
 backup_kv_cache = _NATIVE.backup_kv_cache
 restore_kv_cache = _NATIVE.restore_kv_cache
 discard_kv_cache_backup = _NATIVE.discard_kv_cache_backup

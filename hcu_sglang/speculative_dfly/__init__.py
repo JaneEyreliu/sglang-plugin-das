@@ -3,6 +3,26 @@ from sglang.srt.speculative.spec_info import CustomSpecAlgo, SpeculativeAlgorith
 _registered = False
 
 
+def upstream_owns_dfly() -> bool:
+    """SGLang 0.5.22+ ships a builtin ``SpeculativeAlgorithm.DFLY``.
+
+    ``spec_registry`` rejects re-registering any name that already belongs to
+    the enum, so the plugin can no longer own the name.  The HCU worker has not
+    been rebased onto the upstream implementation yet.
+    """
+    return "DFLY" in SpeculativeAlgorithm.__members__
+
+
+def check_dfly_support(cfg, label: str) -> None:
+    if getattr(cfg, "speculative_algorithm", None) == "DFLY" and upstream_owns_dfly():
+        raise ValueError(
+            f"{label} HCU DFLY is unavailable: this sglang ships a builtin DFLY "
+            "algorithm, so the HCU plugin no longer registers its own worker "
+            "(reserved-name collision), and the upstream worker has not been "
+            "validated on HCU"
+        )
+
+
 class DFlyAlgorithm(CustomSpecAlgo):
     def need_topk(self):
         return False
@@ -178,6 +198,13 @@ def finalize_seed_graphs(original, model_runner):
 def register_hooks():
     global _registered
     if _registered:
+        return
+    if upstream_owns_dfly():
+        # 上游 #51938 把 DFLY 变成内建算法，spec_registry 的保留名守卫会在这里的
+        # @SpeculativeAlgorithm.register("DFLY") 抛 ValueError；异常会打断 hcu
+        # plugin 整个 register()，连 --quantization 等选项都注册不上。HCU worker
+        # 尚未移植到上游实现上，故整体跳过，并在型号默认值里显式拒绝 DFLY。
+        _registered = True
         return
     from sglang.srt.environ import envs
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
