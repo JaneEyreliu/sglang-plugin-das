@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import os
 from collections import Counter
 from typing import Iterable, Optional, Tuple
 
@@ -35,11 +36,13 @@ class DFlyExternalIndexer(nn.Module):
     def __init__(self):
         super().__init__()
         self.rows: Optional[torch.Tensor] = None
+        self.active_topk: Optional[int] = None
 
     def forward(
         self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
     ):
-        return self.rows[: q_lora.shape[0]]
+        rows = self.rows[: q_lora.shape[0]]
+        return rows if self.active_topk is None else rows[:, : self.active_topk]
 
 
 from hcu_sglang.models.hyv4_formal.text import HYV4Attention
@@ -216,6 +219,7 @@ class HYV4FlashDFly(nn.Module):
         self.draft_rows: Optional[torch.Tensor] = None
         self.draft_counts: Optional[torch.Tensor] = None
         self.candidates_out: Optional[torch.Tensor] = None
+        self._flashmla_metadata_cache: dict[tuple[int, int], object] = {}
 
     def bind_target(self, embed_tokens, lm_head) -> None:
         self.__dict__["embed_tokens"] = embed_tokens
@@ -255,17 +259,58 @@ class HYV4FlashDFly(nn.Module):
         )
         backend = get_attn_backend()
         metadata = backend.forward_metadata
-        backend.forward_metadata = dataclasses.replace(
-            metadata, dsa_cache_seqlens_int32=self.draft_counts[:num_rows]
-        )
         fused_topk = backend.use_fused_topk
         decode_impl = backend.dsa_decode_impl
         fp8_draft = getattr(backend, "dfly_fp8_draft", False)
         fp8_tokens_per_request = getattr(backend, "dfly_fp8_tokens_per_request", 1)
-        backend.dfly_fp8_draft = backend.dsa_kv_cache_store_fp8
-        backend.dfly_fp8_tokens_per_request = width
-        backend.use_fused_topk = True
-        backend.dsa_decode_impl = "flashmla_sparse"
+        prev_dfly_kv_topk = getattr(backend, "dfly_flashmla_kv_topk", None)
+        draft_topk = self.draft_rows.shape[-1]
+        use_dfly_flashmla_kv = (
+            num_rows > 0
+            and os.getenv("SGLANG_HY4_DFLY_FLASHMLA_KV", "1") == "1"
+            and decode_impl == "flashmla_kv"
+            and getattr(backend, "dsa_kv_cache_store_fp8", False)
+            and draft_topk % 64 == 0
+        )
+        if use_dfly_flashmla_kv:
+            cache_key = (num_rows, draft_topk)
+            draft_flashmla_meta = self._flashmla_metadata_cache.get(cache_key)
+            if draft_flashmla_meta is None:
+                draft_flashmla_meta = backend._compute_flashmla_metadata(
+                    cache_seqlens=self.draft_counts[:num_rows],
+                    seq_len_q=1,
+                    topk=draft_topk,
+                )
+                if not torch.cuda.is_current_stream_capturing():
+                    self._flashmla_metadata_cache[cache_key] = draft_flashmla_meta
+            backend.forward_metadata = dataclasses.replace(
+                metadata,
+                dsa_cache_seqlens_int32=self.draft_counts[:num_rows],
+                flashmla_metadata=draft_flashmla_meta,
+            )
+            backend.dfly_flashmla_kv_topk = draft_topk
+            backend.use_fused_topk = True
+            backend.dsa_decode_impl = "flashmla_kv"
+            if num_rows and not getattr(self, "_dfly_flashmla_kv_logged", False):
+                logger.info(
+                    "DFLY FP8 FlashMLA KV decode active: draft_topk=%d (raw=%d)",
+                    draft_topk,
+                    self.dfly_config.draft_index_topk,
+                )
+                self._dfly_flashmla_kv_logged = True
+        else:
+            backend.forward_metadata = dataclasses.replace(
+                metadata, dsa_cache_seqlens_int32=self.draft_counts[:num_rows]
+            )
+            backend.dfly_fp8_draft = backend.dsa_kv_cache_store_fp8
+            backend.dfly_fp8_tokens_per_request = width
+            backend.use_fused_topk = True
+            backend.dsa_decode_impl = "flashmla_sparse"
+        active_topk = (
+            draft_topk if use_dfly_flashmla_kv else self.dfly_config.draft_index_topk
+        )
+        for layer in self.layers:
+            layer.indexer.active_topk = active_topk
         try:
             block_ids = input_ids.view(bs, width)
             drafts = self.propose(
@@ -280,6 +325,7 @@ class HYV4FlashDFly(nn.Module):
             backend.dsa_decode_impl = decode_impl
             backend.dfly_fp8_draft = fp8_draft
             backend.dfly_fp8_tokens_per_request = fp8_tokens_per_request
+            backend.dfly_flashmla_kv_topk = prev_dfly_kv_topk
         block_ids[:, 1:] = drafts
         self.candidates_out[:num_rows].copy_(input_ids)
 

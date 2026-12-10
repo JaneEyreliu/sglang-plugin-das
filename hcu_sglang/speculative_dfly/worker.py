@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Optional
 
 from hcu_sglang.speculative_dfly.utils import commit_accept
@@ -129,10 +130,15 @@ class DFlyWorkerV2(BaseSpecWorker):
             dtype=self.model_runner.dtype,
             device=self.device,
         )
+        draft_rows_topk = (
+            ((config.draft_index_topk + 63) // 64) * 64
+            if os.getenv("SGLANG_HY4_DFLY_FLASHMLA_KV", "1") == "1"
+            else config.draft_index_topk
+        )
         self.dfly.bind_buffers(
             state=self.state,
             draft_rows=torch.full(
-                (config.num_layers, self._max_rows, config.draft_index_topk),
+                (config.num_layers, self._max_rows, draft_rows_topk),
                 -1,
                 dtype=torch.int32,
                 device=self.device,

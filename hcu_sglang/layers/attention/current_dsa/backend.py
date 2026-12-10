@@ -3598,8 +3598,9 @@ class DeepseekSparseAttnBackend(
             kv_cache = quantize_k_cache(kv_cache)
 
         indices = page_table_1.unsqueeze(1)
+        expected_topk = getattr(self, "dfly_flashmla_kv_topk", None) or self.dsa_index_topk
         assert (
-            indices.shape[-1] == self.dsa_index_topk
+            indices.shape[-1] == expected_topk
         )  # requirement of FlashMLA decode kernel
 
         # MLP-sync can append synthetic speculative rows. HCU FlashMLA must
@@ -3618,6 +3619,7 @@ class DeepseekSparseAttnBackend(
                     cache_seqlens=cache_seqlens,
                     seq_len_q=1,
                     num_heads_q=target_q_heads,
+                    topk=expected_topk,
                 )
 
         if needs_repad and num_valid == 0:
@@ -4467,11 +4469,14 @@ class DeepseekSparseAttnBackend(
         cache_seqlens: torch.Tensor,
         seq_len_q: int,
         num_heads_q: Optional[int] = None,
+        topk: Optional[int] = None,
     ):
         get_mla_metadata = get_flashmla_op("get_mla_metadata", is_hcu=_is_hcu)
 
         if num_heads_q is None:
             num_heads_q = self.flashmla_kv_num_q_heads
+        if topk is None:
+            topk = self.dsa_index_topk
 
         return wrap_flashmla_metadata_result(
             get_mla_metadata(
@@ -4482,7 +4487,7 @@ class DeepseekSparseAttnBackend(
                 num_heads_k=1,
                 num_heads_q=num_heads_q,
                 is_fp8_kvcache=True,
-                topk=self.dsa_index_topk,
+                topk=topk,
             ),
             is_hcu=_is_hcu,
         )
