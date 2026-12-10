@@ -20,6 +20,8 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+import os
+
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 import sglang.srt.models.deepseek_v2 as N0
@@ -354,6 +356,11 @@ def prepare_qkv_latent(
     ):
         quant, scale, bf16 = hidden_states
         return self.fused_qkv_a_proj_with_mqa((quant, scale, bf16.dtype))[0]
+    if input_quant_args is None:
+        pending = getattr(self, "_pending_qkv_input_quant_args", None)
+        if pending is not None and pending[0] is hidden_states:
+            input_quant_args = pending[1]
+            self._pending_qkv_input_quant_args = None
     if input_quant_args is not None:
         return self.fused_qkv_a_proj_with_mqa(
             hidden_states, input_quant_args=input_quant_args
@@ -397,11 +404,40 @@ def forward_absorb_prepare(
     # True between the alt-stream fork and its consumption in the born
     # block; also suppresses the duplicate split/rope on that path.
     self._q8kv8_qprep_overlap_pending = False
-    attention_output_gate = (
-        self.prepare_attention_output_gate(hidden_states)
-        if hasattr(self, "prepare_attention_output_gate")
-        else None
-    )
+    self._pending_qkv_input_quant_args = None
+    if (
+        C._is_hcu
+        and os.getenv("SGLANG_HCU_ATTN_GATE_QKV_QUANT_REUSE", "1") == "1"
+        and hasattr(self, "prepare_attention_output_gate")
+        and hasattr(self, "linear_gate")
+        and getattr(self, "_gate_backend", None) != "hpc"
+        and not getattr(self, "gate_cp_shard_enabled", False)
+        and getattr(self.linear_gate.quant_method, "supports_prequantized_input", False)
+        and self.q_lora_rank is not None
+        and self.has_fused_proj
+        and getattr(
+            self.fused_qkv_a_proj_with_mqa.quant_method,
+            "supports_prequantized_input",
+            False,
+        )
+        and isinstance(hidden_states, N1.torch.Tensor)
+        and hidden_states.ndim == 2
+        and hidden_states.is_cuda
+        and hidden_states.numel() > 0
+    ):
+        from lightop.quant import per_token_quant_int8
+
+        shared_quant_args = per_token_quant_int8(hidden_states)
+        attention_output_gate = self.linear_gate(
+            hidden_states, input_quant_args=shared_quant_args
+        )[0]
+        self._pending_qkv_input_quant_args = (hidden_states, shared_quant_args)
+    else:
+        attention_output_gate = (
+            self.prepare_attention_output_gate(hidden_states)
+            if hasattr(self, "prepare_attention_output_gate")
+            else None
+        )
 
     fuse_bmm_attention = (
         self.q_lora_rank is not None
@@ -426,13 +462,13 @@ def forward_absorb_prepare(
     kv_fusion = False
     fusion_plan: N1.Optional[N1.MlaBmmFusionPlan] = None
     if self.q_lora_rank is not None:
-        q, latent_cache = (
-            N1.get_attn_tp_context()
-            .fetch_qkv_latent()
-            .split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
+        try:
+            qkv_latent = N1.get_attn_tp_context().fetch_qkv_latent()
+        finally:
+            self._pending_qkv_input_quant_args = None
+        q, latent_cache = qkv_latent.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+            dim=-1,
         )
         k_nope = latent_cache[..., : self.kv_lora_rank]
         if (
@@ -449,8 +485,38 @@ def forward_absorb_prepare(
 
             kv_fusion = use_fused_kv_producer(self, forward_batch, positions, latent_cache)
 
+        q_b_input_quant_args = None
+        if (
+            C._is_hcu
+            and os.getenv("SGLANG_HCU_MLA_FUSED_QKV_NORM_QUANT", "1") == "1"
+            and not kv_fusion
+            and not q_replicate_active
+            and self.has_q_b_proj
+            and not getattr(self, "_use_min_latency_q_b_gemm", False)
+            and getattr(self.q_b_proj.quant_method, "supports_prequantized_input", False)
+            and self.q_a_layernorm.weight.numel() == self.q_lora_rank
+            and self.kv_a_layernorm.weight.numel() == self.kv_lora_rank
+        ):
+            from hcu_sglang.layers.fused_rms_quant import (
+                fused_mla_qkv_a_rms_norm_per_token_quant,
+                supports_fused_mla_qkv_a_rms_quant_input,
+            )
+
+            if supports_fused_mla_qkv_a_rms_quant_input(
+                qkv_latent, self.q_a_layernorm.weight, self.kv_a_layernorm.weight
+            ):
+                q_b_input_quant_args = fused_mla_qkv_a_rms_norm_per_token_quant(
+                    packed_input=qkv_latent,
+                    q_weight=self.q_a_layernorm.weight,
+                    kv_weight=self.kv_a_layernorm.weight,
+                    q_epsilon=self.q_a_layernorm.variance_epsilon,
+                    kv_epsilon=self.kv_a_layernorm.variance_epsilon,
+                )
+
         # overlap qk norm
-        if self.alt_stream is not None and get_is_capture_mode() and not C._is_hcu:
+        if q_b_input_quant_args is not None:
+            pass
+        elif self.alt_stream is not None and get_is_capture_mode() and not C._is_hcu:
             current_stream = N1.torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             q = self.q_a_layernorm(q)
@@ -480,7 +546,12 @@ def forward_absorb_prepare(
             self.alt_stream.wait_stream(current_stream)
             with N1.torch.cuda.stream(self.alt_stream):
                 k_nope = k_nope.unsqueeze(1)
-                q = self.q_b_proj_forward(q)
+                if q_b_input_quant_args is not None:
+                    q = self.q_b_proj(q, input_quant_args=q_b_input_quant_args)[0].view(
+                        -1, self.num_local_heads, self.qk_head_dim
+                    )
+                else:
+                    q = self.q_b_proj_forward(q)
             if self.should_run_indexer(prev_topk_indices):
                 topk_indices = self.indexer(
                     x=hidden_states,
@@ -506,7 +577,12 @@ def forward_absorb_prepare(
                     self.qk_head_dim,
                 )
             else:
-                q = self.q_b_proj_forward(q)
+                if q_b_input_quant_args is not None:
+                    q = self.q_b_proj(q, input_quant_args=q_b_input_quant_args)[0].view(
+                        -1, self.num_local_heads, self.qk_head_dim
+                    )
+                else:
+                    q = self.q_b_proj_forward(q)
 
             # Hoist these above the DSA indexer split op so the indexer
             # and the composite bmm+attention split op are adjacent in FX.
