@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
 from typing import (
@@ -1570,6 +1571,154 @@ def biased_topk_impl(
     return topk_weights, topk_ids
 
 
+def _can_hcu_deepep_fuse_pad_int64(
+    num_fused_shared_experts: int,
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    packed_out: Optional[torch.Tensor] = None,
+) -> tuple[bool, bool]:
+    if not (
+        _is_hcu
+        and not _use_aiter
+        and packed_out is None
+        and num_fused_shared_experts == 0
+        and not has_per_rank_fused_shared_slots(num_fused_shared_experts)
+        and not is_expert_remapping_enabled()
+        and getattr(expert_location_dispatch_info, "ep_dispatch_algorithm", None)
+        not in ("lp", "load_aware", "fake")
+        and get_moe_a2a_backend().is_deepep()
+    ):
+        return False, False
+    return (
+        os.getenv("SGLANG_HCU_TOPK_FUSE_PAD_MASK", "1") == "1",
+        os.getenv("SGLANG_HCU_TOPK_INT64_OUT", "1") == "1",
+    )
+
+
+def _hcu_moe_fused_gate(
+    scores: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    topk: int,
+    scoring_func: str = "sigmoid",
+    num_fused_shared_experts: int = 0,
+    renormalize: bool = True,
+    routed_scaling_factor: float = 1.0,
+    apply_routed_scaling_factor_on_output: bool = False,
+    moe_softcapping: float = 0.0,
+    num_expert_group: int = 1,
+    topk_group: int = 1,
+    *,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    packed_out: Optional[torch.Tensor] = None,
+    sqrtsoftplus_log1p: bool = False,
+    indices_dtype: torch.dtype = torch.int32,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    from sglang.kernels.ops.moe import moe_fused_gate as _mfg
+
+    if indices_dtype == torch.int32:
+        return _mfg.moe_fused_gate(
+            scores,
+            bias,
+            topk=topk,
+            scoring_func=scoring_func,
+            num_fused_shared_experts=num_fused_shared_experts,
+            renormalize=renormalize,
+            routed_scaling_factor=routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            moe_softcapping=moe_softcapping,
+            num_expert_group=num_expert_group,
+            topk_group=topk_group,
+            num_token_non_padded=num_token_non_padded,
+            packed_out=packed_out,
+            sqrtsoftplus_log1p=sqrtsoftplus_log1p,
+        )
+
+    scoring_func_int = _mfg._SCORING_FUNC_MAP.get(scoring_func.lower())
+    assert scoring_func_int is not None, f"Unknown scoring_func '{scoring_func}'"
+    assert scores.dtype in (torch.float32, torch.float16, torch.bfloat16)
+    assert scores.ndim == 2
+    if bias is None:
+        assert scoring_func.lower() == "softmax"
+    else:
+        assert bias.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        assert bias.ndim == 1 and scores.size(1) == bias.size(0)
+    assert topk > num_fused_shared_experts
+    assert packed_out is None, "packed_out requires int32 indices_dtype"
+    if routed_scaling_factor is None:
+        routed_scaling_factor = 1.0
+
+    M, N = scores.shape
+    K = topk
+    K_routed = topk - num_fused_shared_experts
+    if num_expert_group > 1:
+        assert N % num_expert_group == 0
+        assert 1 <= topk_group <= num_expert_group
+    experts_per_group = N // num_expert_group
+    BLOCK_G = triton.next_power_of_2(num_expert_group)
+
+    weights = torch.empty((M, K), dtype=torch.float32, device=scores.device)
+    indices = torch.empty((M, K), dtype=indices_dtype, device=scores.device)
+    if M == 0:
+        return weights, indices
+
+    BLOCK_N = triton.next_power_of_2(N)
+    BLOCK_K = triton.next_power_of_2(K)
+    BLOCK_M = max(1, min(4, 256 // BLOCK_N))
+    num_warps = 1 if BLOCK_N <= 512 else 4
+    grid = (triton.cdiv(M, BLOCK_M),)
+    use_pdl = _mfg.is_arch_support_pdl()
+    extra = {"launch_pdl": True} if use_pdl else {}
+    _unused_i32 = _mfg._dummy_i32(scores.device)
+    _mfg._router_triton_kernel[grid](
+        scores,
+        bias if bias is not None else scores,
+        None,
+        None,
+        num_token_non_padded,
+        weights,
+        indices,
+        _unused_i32,
+        M,
+        float(routed_scaling_factor),
+        float(moe_softcapping),
+        N=N,
+        K=K,
+        K_ROUTED=K_routed,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        N_GROUP=num_expert_group,
+        TOPK_GROUP=topk_group,
+        EXPERTS_PER_GROUP=experts_per_group,
+        BLOCK_G=BLOCK_G,
+        SCORING_FUNC=scoring_func_int,
+        SQRTSOFTPLUS_LOG1P=bool(sqrtsoftplus_log1p),
+        HAS_SOFTCAP=bool(moe_softcapping != 0.0),
+        RENORMALIZE=bool(renormalize),
+        APPLY_SCALE=bool(apply_routed_scaling_factor_on_output),
+        HAS_BIAS=bias is not None,
+        HAS_TOKEN_BIAS=False,
+        BIAS_ALT_TOKEN_ID=None,
+        HAS_PADDING=num_token_non_padded is not None,
+        HAS_PACKED=False,
+        RENORMALIZE_EPSILON=0.0,
+        USE_PDL=use_pdl,
+        stride_bias=bias.stride(0) if bias is not None else 0,
+        stride_bias_alt=0,
+        stride_input_ids=0,
+        stride_sm=scores.stride(0),
+        stride_sn=scores.stride(1),
+        stride_wm=weights.stride(0),
+        stride_wk=weights.stride(1),
+        stride_im=indices.stride(0),
+        stride_ik=indices.stride(1),
+        stride_pm=0,
+        stride_pk=0,
+        num_warps=num_warps,
+        **extra,
+    )
+    return weights, indices
+
+
 def biased_topk_jit_kernel_impl(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1630,13 +1779,16 @@ def biased_topk_jit_kernel_impl(
 
     else:
         assert router_logits_partials is None
-        from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
-
         # DeepSeek-V4 stores e_score_correction_bias in bf16 (for the aiter
         # sqrtsoftplus topk path). moe_fused_gate upcasts the bias to fp32
         # in-register, so pass it through directly rather than allocating a fresh
         # fp32 copy of this static routing bias on every MoE invocation.
-        topk_weights, topk_ids = moe_fused_gate(
+        _hcu_fuse_pad, _hcu_emit_i64 = _can_hcu_deepep_fuse_pad_int64(
+            num_fused_shared_experts,
+            expert_location_dispatch_info,
+            packed_out,
+        )
+        topk_weights, topk_ids = _hcu_moe_fused_gate(
             gating_output,
             correction_bias,
             topk=topk,
@@ -1647,17 +1799,17 @@ def biased_topk_jit_kernel_impl(
             apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             num_token_non_padded=(
                 num_token_non_padded
-                if _fused_gate_masks_padded_rows(scoring_func)
+                if (_hcu_fuse_pad or _fused_gate_masks_padded_rows(scoring_func))
                 else None
             ),
             # Optional FlashInfer routed-MoE packed ids, written in the same launch.
             packed_out=packed_out,
             sqrtsoftplus_log1p=sqrtsoftplus_log1p,
+            indices_dtype=torch.int64 if _hcu_emit_i64 else torch.int32,
         )
-        topk_weights, topk_ids = (
-            topk_weights.to(torch.float32),
-            topk_ids.to(torch.int32),
-        )
+        topk_weights = topk_weights.to(torch.float32)
+        if not _hcu_emit_i64:
+            topk_ids = topk_ids.to(torch.int32)
         return topk_weights, topk_ids
 
 
@@ -2095,26 +2247,43 @@ def biased_grouped_topk_gpu(
         not dynamic_bias
         and (
             (_is_cuda and num_expert_group and num_expert_group > 1)
-            # ROCm also admits single-group routing; CUDA's condition is unchanged.
-            or (_is_hip and num_expert_group)
+            # ROCm/HCU also admits single-group routing; CUDA's condition is unchanged.
+            or ((_is_hip or _is_hcu) and num_expert_group)
         )
-    ) and envs.SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK.get():
+    ) and (
+        envs.SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK.get()
+        or (
+            _is_hcu
+            and num_expert_group == 1
+            and (topk_group is None or topk_group == 1)
+            and any(
+                _can_hcu_deepep_fuse_pad_int64(
+                    num_fused_shared_experts,
+                    expert_location_dispatch_info,
+                )
+            )
+        )
+    ):
         # Opt-in: unified Triton router for DeepSeek-V3 grouped routing. Bit-exact
         # with the flashinfer/AOT paths on DeepSeek-V3.2 e2e (validated); handles any
         # experts-per-group (no <=32 cap). Off by default — see the env-var comment.
-        from sglang.kernels.ops.moe.moe_fused_gate import (
-            moe_fused_gate as jit_grouped_gate,
-        )
-
         # The kernel wants the total width; select_experts passes a routed-only
         # topk on the aiter path only (`num_routed_topk if _use_aiter else top_k`).
         #
         # True, not the caller's flag: an aiter runner skips the post-MoE multiply,
         # so the routed weights must carry routed_scaling_factor and the shared
         # slot must be 1.0. That flag describes the runner, not this kernel.
-        return jit_grouped_gate(
+        _hcu_fuse_pad, _hcu_emit_i64 = _can_hcu_deepep_fuse_pad_int64(
+            num_fused_shared_experts,
+            expert_location_dispatch_info,
+        )
+        return _hcu_moe_fused_gate(
             gating_output,
-            correction_bias.to(dtype=torch.float32),
+            (
+                correction_bias
+                if correction_bias.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                else correction_bias.to(dtype=torch.float32)
+            ),
             topk + num_fused_shared_experts if _use_aiter else topk,
             scoring_func="sigmoid",
             num_fused_shared_experts=num_fused_shared_experts,
@@ -2129,6 +2298,8 @@ def biased_grouped_topk_gpu(
             ),
             num_expert_group=num_expert_group,
             topk_group=topk_group,
+            num_token_non_padded=num_token_non_padded if _hcu_fuse_pad else None,
+            indices_dtype=torch.int64 if _hcu_emit_i64 else torch.int32,
         )
     if (
         _is_cuda
@@ -2703,7 +2874,13 @@ def _post_process_topk_ids(
             topk_ids = torch.cat([routed_cols, shared_cols], dim=-1)
             # ExpertDistributionRecorder tracks only EPLB physical routed experts.
             recorder_topk_ids = routed_cols
-        else:
+        elif not (
+            padded_rows_masked
+            and (
+                expert_location_dispatch_info is None
+                or not is_expert_remapping_enabled()
+            )
+        ):
             # A remap table indexed by -1 aliases its last entry, so only the
             # identity-remap branch may drop the padded-row mask.
             topk_ids = _biased_grouped_topk_postprocess(
@@ -2711,7 +2888,11 @@ def _post_process_topk_ids(
                 expert_location_dispatch_info,
                 (
                     None
-                    if padded_rows_masked and expert_location_dispatch_info is None
+                    if padded_rows_masked
+                    and (
+                        expert_location_dispatch_info is None
+                        or not is_expert_remapping_enabled()
+                    )
                     else num_token_non_padded
                 ),
             )
@@ -2744,7 +2925,15 @@ def _post_process_topk_ids(
             if lp_has_shared_cols:
                 recorder_topk_ids = dispatched_ids
             remap_info = None
-        if skip_deepep_padded_tokens and not use_per_rank_shared_slots:
+        if (
+            skip_deepep_padded_tokens
+            or (
+                _is_hcu
+                and not _use_aiter
+                and get_moe_a2a_backend().is_deepep()
+                and (padded_rows_masked or topk_ids.dtype == torch.int64)
+            )
+        ) and not use_per_rank_shared_slots:
             # DeepEP disables shared-expert fusion by default. On that main HCU
             # path no later operation can introduce another route, so remap and
             # the final -1 padding mask can be compiled into one kernel. Emit
@@ -2752,12 +2941,21 @@ def _post_process_topk_ids(
             # otherwise its dispatcher adds one copy kernel per MoE layer. Keep
             # the post-shared-expert mask below for the explicitly forced fused
             # shared-expert configuration.
-            topk_ids = _biased_grouped_topk_postprocess(
-                topk_ids,
-                remap_info,
-                num_token_non_padded,
-                output_int64=True,
-            )
+            if not (
+                padded_rows_masked
+                and remap_info is None
+                and topk_ids.dtype == torch.int64
+            ):
+                topk_ids = _biased_grouped_topk_postprocess(
+                    topk_ids,
+                    remap_info,
+                    (
+                        None
+                        if padded_rows_masked and remap_info is None
+                        else num_token_non_padded
+                    ),
+                    output_int64=True,
+                )
             hip_deepep_postprocessed = True
         else:
             # Let append kernels materialize padded ids when remapping is disabled.
@@ -3088,6 +3286,24 @@ def select_experts(
                 expert_location_dispatch_info=expert_location_dispatch_info,
                 fused_shared_experts_scaling_factor=topk_config.fused_shared_experts_scaling_factor,
             )
+            if (
+                correction_bias.ndim != 2
+                and (_is_hip or _is_hcu)
+                and num_expert_group
+                and (
+                    envs.SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK.get()
+                    or (
+                        _is_hcu
+                        and num_expert_group == 1
+                        and (topk_group is None or topk_group == 1)
+                    )
+                )
+                and _can_hcu_deepep_fuse_pad_int64(
+                    num_fused_shared_experts_for_gate,
+                    expert_location_dispatch_info,
+                )[0]
+            ):
+                padded_rows_masked = True
 
     elif torch_native and custom_routing_function is None:
         assert num_token_non_padded is None, (
@@ -3197,6 +3413,15 @@ def select_experts(
             padded_rows_masked = (
                 use_lightop_pad_int64_fusion
                 or _fused_gate_masks_padded_rows(scoring_func)
+                or (
+                    _biased_topk is biased_topk_jit_kernel_impl
+                    and not (_use_aiter and scoring_func == "sqrtsoftplus")
+                    and _can_hcu_deepep_fuse_pad_int64(
+                        num_fused_shared_experts_for_gate,
+                        expert_location_dispatch_info,
+                        packed_topk,
+                    )[0]
+                )
             )
         elif (
             get_moe_runner_backend().is_flashinfer_trtllm_routed()
