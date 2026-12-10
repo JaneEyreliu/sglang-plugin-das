@@ -10,22 +10,8 @@ from typing import Any, Callable, Optional
 import torch
 
 
-# 厂商 flash_mla .so 只带 gfx93 的镜像：sparse prefill（phase1_hip.cuh:1701）、
-# decode 的调度元数据（get_decoding_sched_meta.hip:161）、decode 主 kernel 在 gfx936
-# 上全是 "no kernel image is available"。adapter-das 的 sgl_kernel 包提供了同名同签名
-# 且支持 attn_sink 的实现（torch emu，V32 打包 FP8 也读得懂），HCU 上这三个入口都改走它。
-_HCU_ADAPTER_OPS = {
-    "flash_mla_sparse_fwd": "sgl_kernel.flash_mla_sparse",
-    "get_mla_metadata": "sgl_kernel.flash_mla",
-    "flash_mla_with_kvcache": "sgl_kernel.flash_mla",
-}
-
-
 def get_flashmla_op(name: str, *, is_hcu: bool) -> Callable[..., Any]:
-    if is_hcu and name in _HCU_ADAPTER_OPS:
-        module_name = _HCU_ADAPTER_OPS[name]
-    else:
-        module_name = "flash_mla.flash_mla_interface" if is_hcu else "sgl_kernel.flash_mla"
+    module_name = "flash_mla.flash_mla_interface" if is_hcu else "sgl_kernel.flash_mla"
     return getattr(import_module(module_name), name)
 
 

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 
 class FlashMlaRoutingTests(unittest.TestCase):
-    def test_hcu_routes_gfx936_ops_to_adapter_sgl_kernel(self):
+    def test_hcu_routes_all_ops_to_native_flash_mla(self):
         from hcu_sglang.layers.attention.current_dsa import flashmla_backend
 
         calls = []
@@ -33,9 +33,9 @@ class FlashMlaRoutingTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                "sgl_kernel.flash_mla_sparse",
-                "sgl_kernel.flash_mla",
-                "sgl_kernel.flash_mla",
+                "flash_mla.flash_mla_interface",
+                "flash_mla.flash_mla_interface",
+                "flash_mla.flash_mla_interface",
                 "flash_mla.flash_mla_interface",
                 "sgl_kernel.flash_mla",
             ],
