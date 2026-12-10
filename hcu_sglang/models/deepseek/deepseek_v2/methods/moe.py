@@ -20,6 +20,8 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+import os
+
 import logging
 from functools import lru_cache
 
@@ -785,11 +787,15 @@ def forward_deepep(
             if (
                 prefill_stream is None
                 and self.alt_stream is not None
-                and not (C._is_hcu and N0.get_is_capture_mode())
+                and (
+                    not (C._is_hcu and N0.get_is_capture_mode())
+                    or os.getenv("SGLANG_HCU_MOE_DUAL_STREAM_SHARED_OVERLAP", "0") == "1"
+                )
             ):
                 self.alt_stream.wait_stream(N0.torch.cuda.current_stream())
                 with N0.torch.cuda.stream(self.alt_stream):
                     shared_output = self._forward_shared_experts(hidden_states)
+                    hidden_states.record_stream(self.alt_stream)
                     shared_output.record_stream(self.alt_stream)
                     shared_event = self.alt_stream.record_event()
                 if N0.is_in_breakable_cuda_graph():
