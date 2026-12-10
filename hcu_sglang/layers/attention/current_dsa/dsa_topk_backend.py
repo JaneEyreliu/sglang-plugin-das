@@ -146,6 +146,8 @@ class DSATopKBackend(Enum):
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
     ) -> torch.Tensor:
+        if logits.shape[0] == 0:
+            return logits.new_empty((0, topk), dtype=torch.int32)
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
@@ -166,6 +168,10 @@ class DSATopKBackend(Enum):
             and row_starts is None
             and batch_idx_list is None
             and 0 < topk <= 2048
+            and (
+                not _is_hcu
+                or logits.shape[0] <= envs.SGLANG_HCU_TOPK_V2_PAGED_MAX_ROWS.get()
+            )
             and lengths.shape[0]
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
@@ -422,7 +428,10 @@ def _topk_transform_v2_paged(
     padded rows to 0 (see ``fused_dsa_draft_extend_metadata`` /
     ``seqlens_expand_kernel``); 0 takes the trivial all-(-1) output path.
     """
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+    if _is_hcu:
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend.topk import topk_transform_paged_v2
+    else:
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
 
     num_rows = logits.shape[0]
 

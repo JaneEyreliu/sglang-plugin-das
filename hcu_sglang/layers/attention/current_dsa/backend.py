@@ -949,7 +949,10 @@ class DeepseekSparseAttnBackend(
         # when the SGL v2 path is disabled; such metadata is never dispatched to v2.
         if not self.dsa_topk_backend.should_use_topk_v2_paged():
             return None
-        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+        if _is_hcu:
+            from hcu_sglang.models.deepseek.current_v4.hcu_backend.topk import plan_topk_v2
+        else:
+            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
         return plan_topk_v2(seqlens_expanded)
 
@@ -962,7 +965,10 @@ class DeepseekSparseAttnBackend(
         # nothing to refresh.
         if metadata.topk_v2_plan is None:
             return
-        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+        if _is_hcu:
+            from hcu_sglang.models.deepseek.current_v4.hcu_backend.topk import plan_topk_v2
+        else:
+            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
         metadata.topk_v2_plan.copy_(plan_topk_v2(metadata.dsa_seqlens_expanded))
 

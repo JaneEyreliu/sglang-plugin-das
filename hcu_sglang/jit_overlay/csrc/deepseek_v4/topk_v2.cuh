@@ -237,6 +237,24 @@ SGL_DEVICE void paged_transform(const TopKProblem& problem, int32_t* out, const 
     // load into register at once
     indices[i] = problem.out[tx];
   });
+  if constexpr (kMode == TopKMode::PAGE_TABLE) {
+    __shared__ uint32_t s_phys[kMaxTopK];
+#pragma unroll
+    for (uint32_t i = 0; i < kNumElems; ++i) {
+      const uint32_t slot = i * kBlockSize + threadIdx.x;
+      int32_t phys = -1;
+      if (slot < problem.topk && indices[i] >= 0) {
+        phys = transform.page_to_indices(indices[i]);
+      }
+      s_phys[slot] = static_cast<uint32_t>(phys);
+    }
+    __syncthreads();
+    impl::bitonic_sort_u32_block1024<kMaxTopK>(s_phys);
+    for_each_item(problem.topk, [&](uint32_t tx, uint32_t) {
+      out[tx] = static_cast<int32_t>(s_phys[tx]);
+    });
+    return;
+  }
   for_each_item(problem.topk, [&](uint32_t tx, uint32_t i) {
     // safe write to output
     out[tx] = indices[i] >= 0 ? transform.page_to_indices(indices[i]) : -1;
@@ -818,9 +836,17 @@ struct TopKSplit : impl::TopKRadixBase<12> {
     const auto tx = threadIdx.x;
     init_histogram(smem->histogram, tx);
     __syncthreads();
+    uint32_t local_pos_zeros = 0;
     for_each_input(problem.in + chunk.start, chunk.len, [&](float val, uint32_t) {
-      atomicAdd(&smem->histogram[impl::extract_coarse_bin<kHistBits>(val)], 1);
+      if (__float_as_uint(val) == 0u) {
+        ++local_pos_zeros;
+      } else {
+        atomicAdd(&smem->histogram[impl::extract_coarse_bin<kHistBits>(val)], 1);
+      }
     });
+    if (local_pos_zeros != 0) {
+      atomicAdd(&smem->histogram[impl::extract_coarse_bin<kHistBits>(0.0f)], local_pos_zeros);
+    }
     __syncthreads();
     // One atomic per bin per rank, so `split` of them per address at worst.
 #pragma unroll
@@ -875,6 +901,7 @@ struct TopKSplit : impl::TopKRadixBase<12> {
     if (zero_bin && tx == 0) smem->tie_nonzero = 0;
     __syncthreads();
 
+    uint32_t local_zero_eq_overflow = 0;
     for_each_input(problem.in + chunk.start, chunk.len, [&](float val, uint32_t local) {
       const auto idx = chunk.start + local;
       if (val >= v_hi) {
@@ -883,12 +910,20 @@ struct TopKSplit : impl::TopKRadixBase<12> {
         if (pos < topk) [[likely]]
           smem->staged[pos] = static_cast<int32_t>(idx);
       } else if (val >= v_lo) {
-        const auto slot = atomicAdd(&smem->count_eq, 1u);
-        if (zero_bin && __float_as_uint(val) != 0u) atomicOr(&smem->tie_nonzero, 1u);
-        if (slot < kMaxNumTie) [[likely]]
-          smem->tie_values[slot] = {val, idx};
+        if (zero_bin && __float_as_uint(val) == 0u &&
+            *reinterpret_cast<const volatile uint32_t*>(&smem->count_eq) >= kMaxNumTie) {
+          ++local_zero_eq_overflow;
+        } else {
+          const auto slot = atomicAdd(&smem->count_eq, 1u);
+          if (zero_bin && __float_as_uint(val) != 0u) atomicOr(&smem->tie_nonzero, 1u);
+          if (slot < kMaxNumTie) [[likely]]
+            smem->tie_values[slot] = {val, idx};
+        }
       }
     });
+    if (local_zero_eq_overflow != 0) {
+      atomicAdd(&smem->count_eq, local_zero_eq_overflow);
+    }
     __syncthreads();
 
     const auto n_gt = min(smem->count_gt, topk);
@@ -957,7 +992,27 @@ struct TopKSplit : impl::TopKRadixBase<12> {
       __syncthreads();
     }
     const auto remain_topk = above_count < problem.topk ? problem.topk - above_count : 0;
-    handle_tie(smem->tie_values, problem, above_count, tie_count, remain_topk, &smem->tie_handle);
+    if (zero_ties) {
+      __shared__ uint32_t s_zero_take;
+      if (tx == 0) s_zero_take = 0;
+      __syncthreads();
+      for (uint32_t base = problem.input_start; base < problem.seq_len && s_zero_take < remain_topk; base += kBlockSize) {
+        const uint32_t idx = base + tx;
+        if (idx < problem.seq_len && __float_as_uint(problem.in[idx]) == 0u) {
+          const uint32_t slot = atomicAdd(&s_zero_take, 1u);
+          if (slot < remain_topk) {
+            problem.emit(above_count + slot, idx);
+          }
+        }
+        __syncthreads();
+      }
+      const uint32_t emitted = min(s_zero_take, remain_topk);
+      for (uint32_t t = above_count + emitted + tx; t < problem.topk; t += kBlockSize) {
+        problem.out[t] = -1;
+      }
+    } else {
+      handle_tie(smem->tie_values, problem, above_count, tie_count, remain_topk, &smem->tie_handle);
+    }
   }
 };
 
