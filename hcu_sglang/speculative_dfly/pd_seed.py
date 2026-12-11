@@ -321,6 +321,71 @@ def capture_prefill_seed(
     return result
 
 
+_PINNED_STAGING_SLOTS = 8
+
+
+class _PinnedSeedStagingRing:
+    """Small ring of pinned host staging buffers for truly async H2D seed copies."""
+
+    def __init__(self, num_slots: int = _PINNED_STAGING_SLOTS):
+        self._slots = [None] * num_slots
+        self._cursor = 0
+
+    def stage_and_copy(self, hidden_list, topk_list, bonus_ids, device):
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return (
+                torch.stack(hidden_list).to(device, non_blocking=True),
+                torch.stack(topk_list).to(device, non_blocking=True),
+                torch.tensor(bonus_ids, dtype=torch.int64).to(device, non_blocking=True),
+            )
+        bs = len(hidden_list)
+        h_dtype = hidden_list[0].dtype
+        t_dtype = topk_list[0].dtype
+        idx = self._cursor
+        self._cursor = (self._cursor + 1) % len(self._slots)
+        slot = self._slots[idx]
+        if slot is not None:
+            h_buf, t_buf, b_buf, ev = slot
+            if not ev.query():
+                ev.synchronize()
+            if (
+                h_buf.shape[0] < bs
+                or h_buf.shape[1:] != hidden_list[0].shape
+                or h_buf.dtype != h_dtype
+                or t_buf.shape[0] < bs
+                or t_buf.shape[1:] != topk_list[0].shape
+                or t_buf.dtype != t_dtype
+            ):
+                slot = None
+        if slot is None:
+            cap = max(bs, 8)
+            h_buf = torch.empty(
+                (cap, *hidden_list[0].shape), dtype=h_dtype, pin_memory=True
+            )
+            t_buf = torch.empty(
+                (cap, *topk_list[0].shape), dtype=t_dtype, pin_memory=True
+            )
+            b_buf = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+            ev = torch.cuda.Event()
+            self._slots[idx] = (h_buf, t_buf, b_buf, ev)
+        else:
+            h_buf, t_buf, b_buf, ev = slot
+
+        h_view = h_buf[:bs]
+        t_view = t_buf[:bs]
+        b_view = b_buf[:bs]
+        torch.stack(hidden_list, out=h_view)
+        torch.stack(topk_list, out=t_view)
+        for i, tok_id in enumerate(bonus_ids):
+            b_view[i] = tok_id
+
+        hidden_dev = h_view.to(device, non_blocking=True)
+        topk_dev = t_view.to(device, non_blocking=True)
+        bonus_dev = b_view.to(device, non_blocking=True)
+        ev.record(torch.cuda.current_stream(device))
+        return hidden_dev, topk_dev, bonus_dev
+
+
 def initialize_decode_batch(scheduler, batch):
     payloads = [getattr(req, "_hy4_dfly_pd_seed", None) for req in batch.reqs]
     for req, payload in zip(batch.reqs, payloads, strict=True):
@@ -341,8 +406,16 @@ def initialize_decode_batch(scheduler, batch):
 
     worker = scheduler.draft_worker
     device = batch.req_pool_indices.device
-    hidden = torch.stack([p[0] for p in payloads]).to(device, non_blocking=True)
-    logical = torch.stack([p[1] for p in payloads]).to(device, non_blocking=True)
+    ring = getattr(worker, "_hy4_pd_seed_staging_ring", None)
+    if ring is None:
+        ring = _PinnedSeedStagingRing()
+        worker._hy4_pd_seed_staging_ring = ring
+    hidden, logical, bonus = ring.stage_and_copy(
+        [p[0] for p in payloads],
+        [p[1] for p in payloads],
+        [r.output_ids[-1] for r in batch.reqs],
+        device,
+    )
     physical = scheduler.req_to_token_pool.req_to_token[
         batch.req_pool_indices[:, None, None], logical.clamp_min(0).long()
     ]
@@ -351,9 +424,8 @@ def initialize_decode_batch(scheduler, batch):
         hidden=hidden,
         topk=physical.masked_fill(logical < 0, -1).transpose(0, 1),
     )
-    bonus = torch.tensor([r.output_ids[-1] for r in batch.reqs], dtype=torch.int64)
     batch.spec_info = make_draft_input_v2(
-        bonus_tokens=bonus.to(device, non_blocking=True), new_seq_lens=batch.seq_lens
+        bonus_tokens=bonus, new_seq_lens=batch.seq_lens
     )
     # process_prebuilt stashes the bonus only. The first overlap decode also
     # gathers the sequence length from FutureMap, including for reused slots.

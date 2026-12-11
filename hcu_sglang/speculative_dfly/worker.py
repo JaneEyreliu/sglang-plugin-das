@@ -158,6 +158,161 @@ class DFlyWorkerV2(BaseSpecWorker):
     def init_cuda_graphs(self):
         from .seed_graph import init_seed_graph
         init_seed_graph(self)
+        self._warmup_allocator_triton_kernels()
+
+    def _warmup_allocator_triton_kernels(self) -> None:
+        """Pre-compile bs_upper power-of-2 Triton specializations for allocator/spec kernels.
+
+        ``alloc_extend_kernel``, ``assign_req_to_token_pool``, and
+        ``assign_extend_cache_locs`` specialize on ``bs_upper = next_power_of_2(bs)``.
+        Warming those specializations on tiny dummy GPU buffers at startup avoids
+        first-transition JIT/load stalls on individual DP ranks during online decode.
+        """
+        if os.getenv("SGLANG_HCU_DFLY_WARMUP_ALLOCATOR_TRITON", "1") != "1":
+            return
+        try:
+            device = torch.device(self.device)
+        except Exception:
+            return
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return
+
+        req_pool = getattr(self.model_runner, "req_to_token_pool", None)
+        req_to_token = getattr(req_pool, "req_to_token", None)
+        if (
+            not isinstance(req_to_token, torch.Tensor)
+            or not req_to_token.is_cuda
+            or req_to_token.ndim != 2
+        ):
+            return
+
+        pool_len = int(req_to_token.shape[1])
+        width = max(int(self.block_size), 1)
+        if pool_len < width:
+            return
+
+        allocator = getattr(self.model_runner, "token_to_kv_pool_allocator", None)
+        page_size = int(getattr(allocator, "page_size", 0) or 0)
+        max_bs = max(1, int(self._max_rows) // width)
+        cap_bs = min(max_bs, 64)
+        bs_list = []
+        bs = 1
+        while True:
+            bs_list.append(bs)
+            if bs >= cap_bs:
+                break
+            bs *= 2
+
+        try:
+            from sglang.srt.mem_cache.allocation import assign_req_to_token_pool_func
+
+            alloc_extend_fn = None
+            if page_size > 1:
+                if getattr(allocator, "sglang_kvalloc_kernel", False):
+                    try:
+                        from sgl_kernel import kvcacheio
+
+                        alloc_extend_fn = kvcacheio.hcu_alloc_extend_kernel
+                    except Exception:
+                        alloc_extend_fn = None
+                if alloc_extend_fn is None:
+                    from sglang.kernels.ops.memory.allocator import alloc_extend_kernel
+
+                    def _call_triton_alloc_extend(
+                        pre_lens_ptr,
+                        seq_lens_ptr,
+                        last_loc_ptr,
+                        free_page_ptr,
+                        out_indices,
+                        bs,
+                        page_size,
+                    ):
+                        alloc_extend_kernel[(bs,)](
+                            pre_lens_ptr,
+                            seq_lens_ptr,
+                            last_loc_ptr,
+                            free_page_ptr,
+                            out_indices,
+                            1 << (bs - 1).bit_length(),
+                            page_size,
+                        )
+
+                    alloc_extend_fn = _call_triton_alloc_extend
+
+            dummy_req_to_token = torch.zeros(
+                (1, pool_len), dtype=req_to_token.dtype, device=device
+            )
+            for cur_bs in bs_list:
+                if alloc_extend_fn is not None:
+                    pre_lens = torch.zeros((cur_bs,), dtype=torch.int64, device=device)
+                    seq_lens_pg = torch.full(
+                        (cur_bs,), page_size, dtype=torch.int64, device=device
+                    )
+                    last_loc = torch.full(
+                        (cur_bs,), -1, dtype=torch.int64, device=device
+                    )
+                    free_pages = torch.arange(cur_bs, dtype=torch.int64, device=device)
+                    out_indices = torch.empty(
+                        (cur_bs * page_size,), dtype=torch.int64, device=device
+                    )
+                    alloc_extend_fn(
+                        pre_lens_ptr=pre_lens,
+                        seq_lens_ptr=seq_lens_pg,
+                        last_loc_ptr=last_loc,
+                        free_page_ptr=free_pages,
+                        out_indices=out_indices,
+                        bs=cur_bs,
+                        page_size=page_size,
+                    )
+
+                req_pool_indices = torch.zeros(
+                    (cur_bs,), dtype=torch.int64, device=device
+                )
+                cur_kv_lens = torch.zeros((cur_bs,), dtype=torch.int32, device=device)
+                nxt_kv_lens = torch.full(
+                    (cur_bs,), width, dtype=torch.int32, device=device
+                )
+                out_cache_loc = torch.zeros(
+                    (cur_bs * width,), dtype=torch.int64, device=device
+                )
+                assign_req_to_token_pool_func(
+                    req_pool_indices,
+                    dummy_req_to_token,
+                    cur_kv_lens,
+                    nxt_kv_lens,
+                    out_cache_loc,
+                    cur_bs,
+                )
+
+                seq_lens_start = torch.zeros(
+                    (cur_bs,), dtype=torch.int64, device=device
+                )
+                seq_lens_end = torch.full(
+                    (cur_bs,), width, dtype=torch.int64, device=device
+                )
+                assign_extend_cache_locs_func(
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=dummy_req_to_token,
+                    start_offset=seq_lens_start,
+                    end_offset=seq_lens_end,
+                    batch_size=cur_bs,
+                    draft_token_num=width,
+                    device=device,
+                )
+
+            torch.cuda.synchronize(device)
+            logger.info(
+                "DFLY warmed allocator/spec Triton kernels for bs_upper=%s (pool_len=%d, page_size=%d, width=%d)",
+                bs_list,
+                pool_len,
+                page_size,
+                width,
+            )
+        except Exception:
+            logger.warning(
+                "DFLY allocator/spec Triton kernel warmup skipped due to error",
+                exc_info=True,
+            )
 
     def _state_owners(self, batch):
         generations = self.model_runner.req_to_token_pool.req_generation

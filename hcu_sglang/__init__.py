@@ -16,6 +16,10 @@ def register() -> None:
 
     install_aiter_compat()
 
+    from hcu_sglang.compat.triton_compiler import install_triton_compiler_compat
+
+    install_triton_compiler_compat()
+
     from hcu_sglang.environ import apply_qwen36_serve_defaults, register_envs
 
     apply_qwen36_serve_defaults()
