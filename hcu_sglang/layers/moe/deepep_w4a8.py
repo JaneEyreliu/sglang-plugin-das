@@ -1,3 +1,4 @@
+import os
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -141,8 +142,16 @@ def run_masked_moe_core(layer, dispatch):
     if limit is None:
         quantized = fuse_silu_mul_quant_ep(gateup, masked_m)
     else:
+        min_expect_m = int(
+            os.getenv("SGLANG_HCU_MOE_SWIGLU_MIN_EXPECT_M", "64")
+        )
+        clamp_expect_m = (
+            min(capacity, max(expected_m, min_expect_m))
+            if min_expect_m > 0
+            else expected_m
+        )
         quantized = _fuse_silu_mul_clamp_quant(
-            gateup, limit, mask_m=masked_m, expect_m=expected_m
+            gateup, limit, mask_m=masked_m, expect_m=clamp_expect_m
         )
     del gateup
 

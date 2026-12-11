@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -361,11 +363,19 @@ def forward_groupgemm_w8a8_int8_masked(
                 gateup_output, masked_m
             )
         else:
+            min_expect_m = int(
+                os.getenv("SGLANG_HCU_MOE_SWIGLU_MIN_EXPECT_M", "64")
+            )
+            clamp_expect_m = (
+                min(m, max(expected_m, min_expect_m))
+                if min_expect_m > 0
+                else expected_m
+            )
             q_a2_all, q_a2_scale = fuse_silu_mul_clamp_quant(
                 input=gateup_output,
                 limit=self.moe_runner_config.swiglu_limit,
                 mask_m=masked_m,
-                expect_m=expected_m,
+                expect_m=clamp_expect_m,
             )
 
     del gateup_output

@@ -156,6 +156,37 @@ def forward(
     gemm_output_zero_allocator: N.BumpAllocator = None,
     forward_batch: N.ForwardBatch = None,
 ):
+    if (
+        _is_hcu
+        and not getattr(self, "_hcu_bf16_router", False)
+        and not N.get_exec().deterministic.enable_deterministic_inference
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.ndim == 2
+        and 0 < hidden_states.shape[0] <= 64
+        and (
+            self.weight.dtype == torch.float32
+            or (
+                self.weight.dtype == torch.bfloat16
+                and not _glm53_fp8_cp_router(self, forward_batch)
+                and not (
+                    not enable_cp_v2()
+                    and not self.is_deepseek_v4
+                    and forward_batch is not None
+                    and (dsa_use_prefill_cp(forward_batch) or mla_use_prefill_cp(forward_batch))
+                )
+            )
+        )
+    ):
+        from hcu_sglang.layers.moe.hcu_router_gemm import (
+            can_use_hcu_router_gemm,
+            hcu_router_gemm,
+            resolve_bf16_router_weight,
+        )
+
+        w_bf16 = resolve_bf16_router_weight(self)
+        if w_bf16 is not None and can_use_hcu_router_gemm(hidden_states, w_bf16):
+            return hcu_router_gemm(hidden_states, w_bf16)
+
     if self.weight.dtype == torch.float32:
         return N.F.linear(hidden_states.float(), self.weight)
     hidden_states = hidden_states.to(self.weight.dtype)

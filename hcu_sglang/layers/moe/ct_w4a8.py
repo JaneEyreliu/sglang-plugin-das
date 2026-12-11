@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from sglang.srt.runtime_context import get_parallel
@@ -168,11 +170,19 @@ def forward_masked(self, dispatch_output):
             gate_up, tokens_per_expert=masked_m, expect_m=-1
         )
     else:
+        min_expect_m = int(
+            os.getenv("SGLANG_HCU_MOE_SWIGLU_MIN_EXPECT_M", "64")
+        )
+        clamp_expect_m = (
+            min(gate_up.shape[1], max(expected_m, min_expect_m))
+            if min_expect_m > 0
+            else expected_m
+        )
         a2, a2_scale = fuse_silu_mul_clamp_quant_ep(
             input=gate_up,
             limit=swiglu_limit,
             mask_m=masked_m,
-            expect_m=expected_m,
+            expect_m=clamp_expect_m,
         )
     del gate_up
     padded_size = getattr(
