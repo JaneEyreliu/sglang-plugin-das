@@ -2257,6 +2257,14 @@ class DeepseekSparseAttnBackend(
                         )
                         self._hcu_draft_concat_shapes.add(signature)
                     return output
+        if _is_hcu:
+            from hcu_sglang.layers.attention.current_dsa.concat_mla_hcu import (
+                try_concat_mla_hcu,
+            )
+
+            output = try_concat_mla_hcu(q_nope, q_rope)
+            if output is not None:
+                return output
         return concat_mla_absorb_q_general(q_nope, q_rope)
 
     def forward_extend(

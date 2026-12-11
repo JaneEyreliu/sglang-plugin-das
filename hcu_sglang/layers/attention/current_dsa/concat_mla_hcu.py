@@ -3,6 +3,7 @@
 
 """Bit-preserving MLA Q concat for the validated gfx938 draft layouts."""
 
+import os
 from typing import Optional
 
 import torch
@@ -65,6 +66,50 @@ def try_concat_mla_draft_hcu(
     ):
         return None
     heads_per_cta, num_warps = (8, 8) if is_draft_extend else (4, 4)
+    with torch.cuda.device(q_nope.device):
+        out = torch.empty((rows, 64, 576), dtype=q_nope.dtype, device=q_nope.device)
+        concat_two_dimensional[(rows, 64 // heads_per_cta)](
+            q_nope,
+            q_rope,
+            out,
+            q_nope.stride(0),
+            q_nope.stride(1),
+            q_rope.stride(0),
+            q_rope.stride(1),
+            heads_per_cta,
+            num_warps=num_warps,
+        )
+    return out
+
+
+def try_concat_mla_hcu(
+    q_nope: torch.Tensor,
+    q_rope: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """General bit-preserving 64-head (512+64)->576 MLA Q concat for HCU decode/verify."""
+    if os.getenv("SGLANG_HCU_CONCAT_MLA_Q_TRITON", "1") != "1":
+        return None
+    if q_rope is None:
+        return None
+    if not (
+        q_nope.is_cuda
+        and q_rope.is_cuda
+        and q_nope.device == q_rope.device
+        and q_nope.dtype == q_rope.dtype == torch.bfloat16
+        and q_nope.ndim == 3
+        and q_rope.ndim == 3
+        and q_nope.shape[1:] == (64, 512)
+        and q_rope.shape[1:] == (64, 64)
+        and q_nope.shape[0] == q_rope.shape[0]
+        and 1 <= q_nope.shape[0] <= 64
+        and q_nope.stride(2) == 1
+        and q_rope.stride(2) == 1
+        and q_nope.data_ptr() % 16 == 0
+        and q_rope.data_ptr() % 16 == 0
+    ):
+        return None
+    rows = q_nope.shape[0]
+    heads_per_cta, num_warps = (8, 8) if rows >= 8 else (4, 4)
     with torch.cuda.device(q_nope.device):
         out = torch.empty((rows, 64, 576), dtype=q_nope.dtype, device=q_nope.device)
         concat_two_dimensional[(rows, 64 // heads_per_cta)](

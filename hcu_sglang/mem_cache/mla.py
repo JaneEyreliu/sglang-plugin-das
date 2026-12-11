@@ -61,6 +61,16 @@ def _write_lightop(
     dst_buffer: torch.Tensor,
     loc: torch.Tensor,
 ) -> None:
+    if is_hcu():
+        from hcu_sglang.mem_cache.mla_strided_fp8_store import (
+            can_use_strided_mla_fp8_store,
+            strided_mla_fp8_store,
+        )
+
+        if can_use_strided_mla_fp8_store(cache_k_nope, cache_k_rope, dst_buffer, loc):
+            strided_mla_fp8_store(cache_k_nope, cache_k_rope, dst_buffer, loc, 1e-6)
+            return
+
     from lightop import kvcache
 
     kvcache.fused_quantize_and_store_mla_kv_cache(
