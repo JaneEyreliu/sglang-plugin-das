@@ -20,6 +20,8 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+import os
+from sglang.srt.runtime_context import get_forward as _get_forward
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 import sglang.srt.models.deepseek_v2 as N0
@@ -221,6 +223,57 @@ def forward(
             x = gate_up.new_empty((M, N // 2))
             N0.silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
     else:
+        if (
+            C._is_hcu
+            and os.getenv("SGLANG_HCU_MLP_FUSED_SILU_MUL_INT8", "1") == "1"
+            and not N0.torch.compiler.is_compiling()
+            and isinstance(gate_up, N0.torch.Tensor)
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
+            and gate_up.is_cuda
+            and gate_up.dtype == N0.torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.storage_offset() % 32 == 0
+            and getattr(self.down_proj, "input_is_parallel", False)
+            and self.down_proj.input_size_per_partition % 32 == 0
+            and gate_up.shape[1] == 2 * self.down_proj.input_size_per_partition
+            and not _get_forward().sp_active
+        ):
+            _qm = getattr(self.down_proj, "quant_method", None)
+            _scheme = getattr(self.down_proj, "scheme", None)
+            _use_prequant_kw = bool(
+                getattr(_qm, "supports_prequantized_input", False)
+            )
+            _use_ct_int8 = (
+                _scheme is not None
+                and type(_scheme).__name__ == "CompressedTensorsW8A8Int8"
+                and not getattr(_scheme, "is_static_input_scheme", True)
+                and getattr(_scheme, "input_symmetric", False)
+            )
+            if _use_prequant_kw or _use_ct_int8:
+                _fused_fn = getattr(self, "_hcu_fuse_silu_mul_quant", None)
+                if _fused_fn is None:
+                    try:
+                        from lightop.activation import fuse_silu_mul_quant as _fused_fn
+                    except ImportError:
+                        _fused_fn = False
+                    self._hcu_fuse_silu_mul_quant = _fused_fn
+                if _fused_fn:
+                    _q, _scale = _fused_fn(gate_up)
+                    if _use_prequant_kw:
+                        x, _ = self.down_proj(
+                            gate_up[..., : _q.shape[1]],
+                            input_quant_args=(_q, _scale),
+                        )
+                    else:
+                        from hcu_sglang.layers.quantization.compressed_int8 import (
+                            PrequantizedInt8Input,
+                        )
+
+                        x, _ = self.down_proj(
+                            PrequantizedInt8Input(_q, _scale, gate_up.dtype)
+                        )
+                    return x
         x = self.act_fn(gate_up)
     x, _ = self.down_proj(x)
     return x
