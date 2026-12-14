@@ -6091,3 +6091,9 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 从上游 main 的 `039e63c`（#171）单独移植 `bootstrap_vote.py` 和 `PrefillBootstrapQueue` 的资源检查逻辑。HCU 上，当 TP 和 CP 的 CPU 通信组均使用 Gloo，且一个组只有一个 rank、另一个组有多个 rank 时，跳过单 rank 组的归约。多 rank 组仍对准入标志执行 MIN、对 Decode 前缀长度执行 MAX。其余配置沿用原有归约路径。
 
 运行 `python3 tests/runtime/bootstrap_vote.py`，4 个 CPU 进程各通过 32 个用例。另用 8 个 Gloo 进程对比 `c62b23b` 和移植后的资源检查方法。TP1 + CP8 下每个 rank 的 8 组准入结果及前缀长度均一致，每轮归约从 4 次减为 2 次。测试使用模拟队列和资源探针，未测 HCU 服务端到端性能。
+
+## HY4 P/D Prefill 的捕获层同步优化（2026-12-14）
+
+从同一上游提交单独移植 `hidden_capture_consensus.py` 和 `ForwardBatchMethods.init_new` 的调用。Prefill 启用 CP 且 HCU 使用 Gloo 时，各 rank 先用一个 int32 标志确认捕获层列表是否变化。全部未变时复用已协商的层号，有变化时重新收集各 rank 的列表。缓存按模型实例和通信组隔离，发现层号冲突时清空缓存并报错。缓存只保存层号，不保存隐藏状态张量。Decode 沿用原路径。
+
+运行 `python3 tests/runtime/pd_hidden_capture_consensus.py`，2 个 CPU 进程各通过 14 个用例。另用 8 个 Gloo 进程对比 `c62b23b` 和移植后的 `init_new` 捕获层分支，每个 rank 的 9 组结果一致，覆盖单 rank 变化、冲突及恢复。3 次缓存命中均省去对象收集，仍保留一次标志归约。另检查了 Decode 不进入该分支。P/D 在途队列、元数据与 DFLY seed 回归通过 20 项，跳过 1 项 GPU 用例。未验证整模型精度、Graph 和端到端收益。
