@@ -794,6 +794,8 @@ class PrefillBootstrapQueue:
         collective then fails.  Probe resources without side effects and admit
         only the common FIFO prefix before performing any allocation.
         """
+        from hcu_sglang.disagg.bootstrap_vote import all_reduce_bootstrap_vote
+
         ready = [True] * len(self.queue)
         metadata_credits = self.req_to_metadata_buffer_idx_allocator.available_size()
         pool = getattr(getattr(self, "metadata_buffers", None), "pd_hidden_pool", None)
@@ -828,15 +830,19 @@ class PrefillBootstrapQueue:
             hidden_row_credits -= hidden_cost
 
         ready_tensor = torch.tensor(ready, dtype=torch.uint8, device="cpu")
-        torch.distributed.all_reduce(
+        all_reduce_bootstrap_vote(
             ready_tensor,
             op=torch.distributed.ReduceOp.MIN,
             group=self.scheduler.attn_tp_cpu_group,
+            peer_group=self.scheduler.attn_cp_cpu_group,
+            hcu=_is_hcu,
         )
-        torch.distributed.all_reduce(
+        all_reduce_bootstrap_vote(
             ready_tensor,
             op=torch.distributed.ReduceOp.MIN,
             group=self.scheduler.attn_cp_cpu_group,
+            peer_group=self.scheduler.attn_tp_cpu_group,
+            hcu=_is_hcu,
         )
 
         # Only the rank hosting the bootstrap server hears decode's
@@ -856,15 +862,19 @@ class PrefillBootstrapQueue:
             dtype=torch.int64,
             device="cpu",
         )
-        torch.distributed.all_reduce(
+        all_reduce_bootstrap_vote(
             prefix_tensor,
             op=torch.distributed.ReduceOp.MAX,
             group=self.scheduler.attn_tp_cpu_group,
+            peer_group=self.scheduler.attn_cp_cpu_group,
+            hcu=_is_hcu,
         )
-        torch.distributed.all_reduce(
+        all_reduce_bootstrap_vote(
             prefix_tensor,
             op=torch.distributed.ReduceOp.MAX,
             group=self.scheduler.attn_cp_cpu_group,
+            peer_group=self.scheduler.attn_tp_cpu_group,
+            hcu=_is_hcu,
         )
         for req, value in zip(self.queue, prefix_tensor.tolist()):
             if value > 0:

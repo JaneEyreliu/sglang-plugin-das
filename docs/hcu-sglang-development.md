@@ -6085,3 +6085,9 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 - 导览已重建并通过 `tools/build_guide.py --check`。浏览器预览被本地文件 URL 协议策略拦截，实际渲染、交互与窄屏布局未验证，不将静态构建检查当作浏览器验收。
 - 整合回归新增 seed header 仅初始化一次、payload/其他 slot 不被改写、延迟发布保留 `spec_metadata` 的覆盖。上述模型 Prof 来自初始验证基线；整合后的候选只按本次实际回归结果记录，不复用旧 Prof 声称已重新进行模型验收。整合在独立 checkout 中完成，运行目录内已有模型/EPLB 未提交修改保持原状。
 - 推送前远端继续推进至 `7e97ba2`，新增的 SGLang 0.5.22+/gfx936 兼容提交同样保留，不覆盖他人更新。页号/PD seed/Graph 定向回归已通过 38 项；最新兼容树另补相关离线测试、L0 与导览检查，实际结果随整合验证日志留档。
+
+## HY4 P/D Prefill 的单进程组通信优化（2026-12-14）
+
+从上游 main 的 `039e63c`（#171）单独移植 `bootstrap_vote.py` 和 `PrefillBootstrapQueue` 的资源检查逻辑。HCU 上，当 TP 和 CP 的 CPU 通信组均使用 Gloo，且一个组只有一个 rank、另一个组有多个 rank 时，跳过单 rank 组的归约。多 rank 组仍对准入标志执行 MIN、对 Decode 前缀长度执行 MAX。其余配置沿用原有归约路径。
+
+运行 `python3 tests/runtime/bootstrap_vote.py`，4 个 CPU 进程各通过 32 个用例。另用 8 个 Gloo 进程对比 `c62b23b` 和移植后的资源检查方法。TP1 + CP8 下每个 rank 的 8 组准入结果及前缀长度均一致，每轮归约从 4 次减为 2 次。测试使用模拟队列和资源探针，未测 HCU 服务端到端性能。
