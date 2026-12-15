@@ -1017,6 +1017,8 @@ def _update_gather_batch(
             mlp_sync_info.global_num_tokens_for_logprob
         )
         batch.global_cp_num_tokens = mlp_sync_info.global_cp_num_tokens
+    if getattr(mlp_sync_info, "global_num_tokens", None) is not None:
+        batch.hy4_dp_global_num_tokens = list(mlp_sync_info.global_num_tokens)
     if N.get_parallel().enable_cp_tp_group_sharing:
         batch.global_cp_num_tokens = None
 

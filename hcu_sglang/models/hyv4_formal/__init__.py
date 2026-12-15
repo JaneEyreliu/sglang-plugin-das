@@ -100,11 +100,14 @@ def around_language_model_only(original, server_args):
         resolving_view,
     )
 
+    from hcu_sglang.models.hyv4_flash import is_flash
+
     cfg = resolving_view(server_args)
+    hf_config = model_config_of(server_args).hf_config
     if not (
         cfg.language_model_only
         and cfg.disaggregation_mode in ("prefill", "decode")
-        and is_formal(model_config_of(server_args).hf_config)
+        and (is_formal(hf_config) or is_flash(hf_config))
     ):
         return original(server_args)
 

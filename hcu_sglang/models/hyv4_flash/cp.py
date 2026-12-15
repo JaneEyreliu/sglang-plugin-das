@@ -6,15 +6,15 @@ def validate_profile(cfg):
         cfg.cp_strategy == "interleave"
         and cfg.tp_size == cfg.attn_cp_size == cfg.ep_size == 8
         and cfg.moe_a2a_backend == "deepep"
-        and cfg.moe_dense_tp_size == 8
+        and cfg.moe_dense_tp_size in (1, 8)
         and cfg.deepep_mode == "normal"
         and cfg.attn_dp_size == cfg.dp_size == cfg.pp_size == cfg.dcp_size == 1
         and cfg.speculative_algorithm is None
-        and cfg.disaggregation_mode == "null"
+        and cfg.disaggregation_mode in ("null", "prefill")
         and cfg.language_model_only
         and not cfg.enable_dsa_cache_layer_split
     ):
-        raise ValueError("HY4-Flash CP requires text-only interleave TP8/CP8/EP8, DeepEP normal, dense TP8, without MTP, DP, PP, DCP, PD or cache sharding")
+        raise ValueError("HY4-Flash CP requires text-only interleave TP8/CP8/EP8, DeepEP normal, dense TP1 or TP8, without MTP, DP, PP, DCP or cache sharding; PD is supported as prefill only")
 
 
 def active(batch):

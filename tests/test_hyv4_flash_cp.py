@@ -55,7 +55,7 @@ class FlashCPTests(unittest.TestCase):
         scope={"dp_runtime":SimpleNamespace(active=lambda:False),"cp_runtime":SimpleNamespace(active=lambda batch:False),"get_moe_a2a_backend":lambda:backend,"_maybe_all_reduce":lambda x:x*8}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[])),"moe","exec"),scope)
         obj=SimpleNamespace(gate=lambda x:0,topk=lambda x,y:None,experts=lambda x,y:3.0,
-                            routed_latent_down=None,routed_latent_up=None,shared_experts=lambda x:2.0,combine_output_norm=None)
+                            _shared_replicated=False,routed_latent_down=None,routed_latent_up=None,shared_experts=lambda x:2.0,combine_output_norm=None)
         self.assertEqual(scope["_forward_full"](obj,SimpleNamespace(shape=(1,2))),19.0)
         backend.is_deepep=lambda:False
         self.assertEqual(scope["_forward_full"](obj,SimpleNamespace(shape=(1,2))),40.0)
@@ -127,7 +127,8 @@ class FlashCPTests(unittest.TestCase):
     def test_only_supported_non_speculative_profile_is_admitted(self):
         mod=load_policy();cfg=dict(cp_strategy="interleave",tp_size=8,attn_cp_size=8,ep_size=8,moe_dense_tp_size=8,deepep_mode="normal",moe_a2a_backend="deepep",attn_dp_size=1,dp_size=1,pp_size=1,dcp_size=1,speculative_algorithm=None,disaggregation_mode="null",language_model_only=True,enable_dsa_cache_layer_split=False)
         mod.validate_profile(SimpleNamespace(**cfg))
-        for key,value in [("deepep_mode","auto"),("deepep_mode","low_latency"),("moe_dense_tp_size",1),("speculative_algorithm","DFLY"),("language_model_only",False),("moe_a2a_backend","none"),("cp_strategy","zigzag")]:
+        mod.validate_profile(SimpleNamespace(**dict(cfg,moe_dense_tp_size=1,disaggregation_mode="prefill")))
+        for key,value in [("deepep_mode","auto"),("deepep_mode","low_latency"),("moe_dense_tp_size",2),("disaggregation_mode","decode"),("speculative_algorithm","DFLY"),("language_model_only",False),("moe_a2a_backend","none"),("cp_strategy","zigzag")]:
             with self.subTest(key=key),self.assertRaises(ValueError):mod.validate_profile(SimpleNamespace(**dict(cfg,**{key:value})))
 
 

@@ -452,6 +452,15 @@ class DeepEPDispatchMode(IntEnum):
     LOW_LATENCY = auto()
 
 
+_HCU_LL_MIN_HIDDEN = 2048
+
+
+def _ll_padded_hidden_size(hidden_size: int) -> int:
+    if _is_hcu and hidden_size is not None and hidden_size < _HCU_LL_MIN_HIDDEN:
+        return _HCU_LL_MIN_HIDDEN
+    return hidden_size
+
+
 class DeepEPBuffer:
     """Managing facade for the process-wide DeepEP comm buffer; the state
     itself lives on ``ctx.resources`` (one entry per process)."""
@@ -485,6 +494,7 @@ class DeepEPBuffer:
     def register_low_latency_layout(
         cls, group, num_tokens, hidden_size, num_experts, num_topk
     ):
+        hidden_size = _ll_padded_hidden_size(hidden_size)
         state = cls._state()
         args = (num_tokens, hidden_size, group.size(), num_experts)
         state.low_latency_rdma_bytes = max(
@@ -508,6 +518,8 @@ class DeepEPBuffer:
         num_experts: int = -1,
         num_topk: int = -1,
     ):
+        if deepep_mode.enable_low_latency():
+            hidden_size = _ll_padded_hidden_size(hidden_size)
         state = cls._state()
         if state.buffer is not None:
             if _is_hcu and deepep_mode.enable_low_latency():
@@ -1285,6 +1297,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
+        padded_hidden = _ll_padded_hidden_size(self.hidden_size)
+        if padded_hidden != self.hidden_size and hidden_states.shape[-1] == self.hidden_size:
+            hidden_states = torch.nn.functional.pad(
+                hidden_states, (0, padded_hidden - self.hidden_size)
+            )
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
@@ -1327,6 +1344,18 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             hidden_states, hidden_states_scale = hidden_states
         else:
             hidden_states_scale = None
+
+        padded_hidden = _ll_padded_hidden_size(self.hidden_size)
+        if padded_hidden != self.hidden_size and hidden_states.shape[-1] == padded_hidden:
+            hidden_states = hidden_states[..., : self.hidden_size].contiguous()
+            if (
+                hidden_states_scale is not None
+                and hidden_states_scale.ndim == 3
+                and hidden_states_scale.shape[-1] == padded_hidden // 128
+            ):
+                hidden_states_scale = hidden_states_scale[
+                    ..., : self.hidden_size // 128
+                ].contiguous()
 
         deepep_output = DeepEPLLDispatchOutput(
             hidden_states,
@@ -1496,6 +1525,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ):
+        padded_hidden = _ll_padded_hidden_size(self.hidden_size)
+        if padded_hidden != self.hidden_size and hidden_states.shape[-1] == self.hidden_size:
+            hidden_states = torch.nn.functional.pad(
+                hidden_states, (0, padded_hidden - self.hidden_size)
+            )
         hidden_states, event, hook = self._combine_core(
             hidden_states,
             topk_ids,
@@ -1512,6 +1546,10 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
 
         if overlap_args is not None:
             self.device_module.current_stream().wait_stream(overlap_args.stream)
+
+        padded_hidden = _ll_padded_hidden_size(self.hidden_size)
+        if padded_hidden != self.hidden_size and hidden_states.shape[-1] == padded_hidden:
+            hidden_states = hidden_states[..., : self.hidden_size].contiguous()
 
         return hidden_states
 

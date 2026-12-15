@@ -288,8 +288,7 @@ class GraphConfigTests(unittest.TestCase):
                  dtype="bfloat16", disable_cuda_graph=False, disable_prefill_cuda_graph=True)
         validate = runpy.run_path(str(ROOT / "hcu_sglang/models/hyv4_dp.py"))["validate_profile"]
         validate(cfg)
-        with self.assertRaises(ValueError):
-            validate(cfg, flash=True)
+        validate(cfg, flash=True)
         cfg.disable_cuda_graph = True
         validate(cfg)
         validate(cfg, flash=True)

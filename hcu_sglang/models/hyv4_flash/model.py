@@ -1114,8 +1114,13 @@ class HYV4FlashAttention(HYV4Attention):
         return out
 
 
+def _dense_replicated() -> bool:
+    return dp_runtime.active() or get_parallel().moe_dense_tp_size == 1
+
+
 class HYV4FlashDenseMLP(DeepseekV2MLP):
     def __init__(self, config, quant_config, prefix):
+        self._replicated = _dense_replicated()
         super().__init__(
             config.hidden_size,
             config.intermediate_size,
@@ -1123,7 +1128,7 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
             quant_config=quant_config,
             prefix=prefix,
             reduce_results=True,
-            parallel_group="replicated" if dp_runtime.active() else "tp",
+            parallel_group="replicated" if self._replicated else "tp",
         )
         self.post_fc2_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1136,12 +1141,14 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
         return self.post_fc2_norm
 
     def forward(self, x, forward_batch=None, apply_out_norm=True):
-        if cp_runtime.active(forward_batch):
+        if cp_runtime.active(forward_batch) and not self._replicated:
             full = cp_runtime.gather(x, forward_batch)
             return cp_runtime.shard(self._forward_full(full, forward_batch, apply_out_norm), forward_batch)
         return self._forward_full(x, forward_batch, apply_out_norm)
 
     def _forward_full(self, x, forward_batch=None, apply_out_norm=True):
+        if x.shape[0] == 0:
+            return x
         out = super().forward(x)
         if apply_out_norm and self.post_fc2_norm is not None and out.shape[0] > 0:
             out = self.post_fc2_norm(out)
@@ -1208,6 +1215,7 @@ class HYV4FlashMoE(nn.Module):
                 quant_config=None,
                 prefix=f"{prefix}.routed_latent_up",
             )
+        self._shared_replicated = _dense_replicated()
         self.shared_experts = DeepseekV2MLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
@@ -1215,7 +1223,7 @@ class HYV4FlashMoE(nn.Module):
             quant_config=quant_config,
             reduce_results=False,
             prefix=f"{prefix}.shared_experts",
-            parallel_group="replicated" if dp_runtime.active() else "tp",
+            parallel_group="replicated" if self._shared_replicated else "tp",
         )
         self.combine_output_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1254,12 +1262,15 @@ class HYV4FlashMoE(nn.Module):
         if self.routed_latent_up is not None:
             routed = self.routed_latent_up(routed)[0]
         if cp_runtime.active(forward_batch):
-            full = cp_runtime.gather(hidden_states, forward_batch)
-            shared = _maybe_all_reduce(self.shared_experts(full))
-            out = routed + cp_runtime.shard(shared, forward_batch)
+            if self._shared_replicated:
+                out = routed + self.shared_experts(hidden_states)
+            else:
+                full = cp_runtime.gather(hidden_states, forward_batch)
+                shared = _maybe_all_reduce(self.shared_experts(full))
+                out = routed + cp_runtime.shard(shared, forward_batch)
         elif get_moe_a2a_backend().is_deepep():
             shared = self.shared_experts(hidden_states)
-            out = routed + (shared if dp_runtime.active() else _maybe_all_reduce(shared))
+            out = routed + (shared if self._shared_replicated else _maybe_all_reduce(shared))
         else:
             out = _maybe_all_reduce(routed + self.shared_experts(hidden_states))
         if apply_out_norm and self.combine_output_norm is not None:

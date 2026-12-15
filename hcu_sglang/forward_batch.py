@@ -32,6 +32,9 @@ class ForwardBatchMethods:
         materialize_device_tensors: bool = True,
     ) -> None:
         """Populate per-rank token counts for DP-attention MLP synchronization."""
+        hy4_counts = getattr(batch, "hy4_dp_global_num_tokens", None)
+        if hy4_counts is not None:
+            self.hy4_dp_global_num_tokens = hy4_counts
         self.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
         )

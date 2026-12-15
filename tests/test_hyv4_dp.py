@@ -63,7 +63,7 @@ class Hyv4DPTests(unittest.TestCase):
                 for i, part in enumerate(parts):
                     out[i * 2:i * 2 + len(part)].copy_(part)
             batch = SimpleNamespace(global_num_tokens_cpu=[counts[rank]], global_dp_buffer_len=counts[rank])
-            with patch.dict(sys.modules, {context.__name__: context}), patch("torch.distributed.all_gather_object", collect_counts), patch("torch.distributed.all_gather_into_tensor", collect_rows):
+            with patch("torch.cuda.is_current_stream_capturing", return_value=False), patch.dict(sys.modules, {context.__name__: context}), patch("torch.distributed.all_gather_object", collect_counts), patch("torch.distributed.all_gather_into_tensor", collect_rows):
                 mod.prepare(batch, counts[rank])
                 torch.testing.assert_close(mod.gather(parts[rank], batch), expected)
                 torch.testing.assert_close(mod.shard(expected, counts[rank], batch), parts[rank])
@@ -116,25 +116,44 @@ class Hyv4DPTests(unittest.TestCase):
                 with self.subTest(flash=flash, key=key), self.assertRaises(ValueError):
                     mod.validate_profile(SimpleNamespace(**dict(cfg, **{key: value})), flash=flash)
         mod.validate_profile(SimpleNamespace(**dict(cfg, deepep_mode="low_latency")), flash=False)
-        for mode in ("auto", "low_latency"):
-            with self.subTest(mode=mode), self.assertRaises(ValueError):
-                mod.validate_profile(SimpleNamespace(**dict(cfg, deepep_mode=mode)), flash=True)
+        mod.validate_profile(SimpleNamespace(**dict(cfg, deepep_mode="low_latency")), flash=True)
+        with self.assertRaises(ValueError):
+            mod.validate_profile(SimpleNamespace(**dict(cfg, deepep_mode="auto")), flash=True)
         dfly = dict(cfg, speculative_algorithm="DFLY", enable_dp_lm_head=True,
                     kv_cache_dtype="auto", dtype="bfloat16", disable_cuda_graph=True,
                     disable_prefill_cuda_graph=True)
         for flash in (False, True):
             mod.validate_profile(SimpleNamespace(**dfly), flash=flash)
             mod.validate_profile(SimpleNamespace(**dict(dfly, kv_cache_dtype="fp8_e4m3")), flash=flash)
-            if flash:
-                with self.assertRaises(ValueError):
-                    mod.validate_profile(SimpleNamespace(**dict(dfly, disable_cuda_graph=False)), flash=True)
-            else:
-                mod.validate_profile(SimpleNamespace(**dict(dfly, disable_cuda_graph=False)))
+            mod.validate_profile(SimpleNamespace(**dict(dfly, disable_cuda_graph=False)), flash=flash)
             for key, value in [("enable_dp_lm_head", False), ("kv_cache_dtype", "fp8_e5m2"),
                                ("dtype", "float16"),
                                ("disable_prefill_cuda_graph", False)]:
                 with self.subTest(flash=flash, key=key), self.assertRaises(ValueError):
                     mod.validate_profile(SimpleNamespace(**dict(dfly, **{key: value})), flash=flash)
+
+    def test_engram_graph_uses_global_counts_and_restores_state_on_error(self):
+        from unittest.mock import patch
+        mod = policy()
+        model = SimpleNamespace(model=SimpleNamespace(engram_hasher=object()))
+        runner = SimpleNamespace(require_mlp_tp_gather=False, model_runner=SimpleNamespace(model=model))
+        counts = [1, 2, 0, 1, 1, 0, 0, 0]
+        batch = SimpleNamespace(batch_size=1, hy4_dp_global_num_tokens=counts,
+                                original_global_num_tokens_cpu=[1])
+
+        def load(r, b):
+            self.assertTrue(r.require_mlp_tp_gather)
+            self.assertIs(b.original_global_num_tokens_cpu, counts)
+            raise RuntimeError("load failed")
+
+        with patch.object(mod, "active", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "load failed"):
+                mod._around_uniform_dp_graph_call(load, runner, batch)
+            self.assertFalse(runner.require_mlp_tp_gather)
+            self.assertEqual(batch.original_global_num_tokens_cpu, [1])
+            model.model.engram_hasher = None
+            self.assertEqual(mod._around_uniform_dp_graph_call(
+                lambda r, b: b.original_global_num_tokens_cpu, runner, batch), [1])
 
     def test_engram_projects_aligned_global_hashes_before_local_combine(self):
         import torch
@@ -228,7 +247,7 @@ class Hyv4DPTests(unittest.TestCase):
                  "_maybe_all_reduce": forbidden}
         obj = SimpleNamespace(layer_id=1, gate=lambda x: x, topk=TopK(), experts=Experts(),
                               routed_latent_down=None, routed_latent_up=None,
-                              shared_experts=lambda x: x*2, combine_output_norm=None)
+                              _shared_replicated=True, shared_experts=lambda x: x*2, combine_output_norm=None)
         forward = method("HYV4FlashMoE", "_forward_full", scope)
         for rows in (3, 0):
             x = torch.ones(rows, 2)

@@ -36,6 +36,8 @@ def flash_defaults(server_args, hf_config):
     if cfg.dsa_topk_backend != "sgl-kernel":
         raise ValueError("HY4-Flash HCU requires dsa_topk_backend=sgl-kernel")
     if cfg.enable_prefill_cp:
+        if cfg.enable_hisparse:
+            raise ValueError("HY4-Flash HCU does not support HiSparse with prefill CP")
         from .cp import validate_profile
         validate_profile(cfg)
         envs.SGLANG_ENABLE_CP_V2.set(True)
@@ -46,12 +48,20 @@ def flash_defaults(server_args, hf_config):
     from hcu_sglang.speculative_dfly import check_dfly_support
 
     check_dfly_support(cfg, "HY4-Flash")
+    pd_mode = cfg.disaggregation_mode in ("prefill", "decode")
+    if pd_mode and cfg.disaggregation_transfer_backend not in ("mooncake", "fake"):
+        raise ValueError("HY4-Flash HCU PD requires the mooncake or fake transfer backend")
+    pd_supported = (
+        cfg.disaggregation_mode == "null"
+        or (cfg.disaggregation_mode == "prefill" and cfg.enable_prefill_cp)
+        or (cfg.disaggregation_mode == "decode" and dp_enabled)
+    )
     unsupported = {
         "speculative decoding": cfg.speculative_algorithm not in (None, "DFLY"),
         "DCP": cfg.dcp_size > 1,
         "HiCache": cfg.enable_hierarchical_cache,
         "HiSparse": cfg.enable_hisparse,
-        "PD": cfg.disaggregation_mode != "null",
+        "PD": not pd_supported,
         "MoE A2A": cfg.moe_a2a_backend != "none" and not (cfg.enable_prefill_cp or dp_enabled),
         "PP": cfg.pp_size > 1,
         "waterfill": cfg.enable_waterfill,
@@ -72,6 +82,8 @@ def register_hooks():
         return
     from hcu_sglang.speculative_dfly import register_hooks as register_dfly
     register_dfly()
+    from hcu_sglang.models import hyv4_dp
+    hyv4_dp.register_hooks()
     from transformers import AutoConfig
     from .config import HYV4FlashConfig, HYV4FlashTextConfig
     try:
