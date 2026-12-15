@@ -6,6 +6,7 @@
 #include <sgl_kernel/tensor.h>  // TensorMatcher and symbolic tensor validation
 #include <sgl_kernel/utils.h>   // RuntimeCheck and host utilities
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>  // LaunchKernel and PDL helpers
 
 #include <dlpack/dlpack.h>
@@ -24,8 +25,36 @@ constexpr int WARP_SIZE = 32;
 using BallotMask = unsigned int;
 constexpr BallotMask FULL_WARP_MASK = 0xFFFFFFFFu;
 #endif
+
+__device__ __forceinline__ BallotMask hcu_hisparse_spec_ballot(bool predicate) {
+#ifdef USE_ROCM
+  return __ballot(predicate);
+#else
+  return __ballot_sync(FULL_WARP_MASK, predicate);
+#endif
+}
+
+__device__ __forceinline__ int32_t hcu_hisparse_spec_shfl_i32(int32_t value, int lane) {
+#ifdef USE_ROCM
+  return __shfl(value, lane, WARP_SIZE);
+#else
+  return __shfl_sync(FULL_WARP_MASK, value, lane);
+#endif
+}
+
+__device__ __forceinline__ int64_t hcu_hisparse_spec_shfl_i64(int64_t value, int lane) {
+#ifdef USE_ROCM
+  const uint64_t bits = static_cast<uint64_t>(value);
+  const uint32_t lo = static_cast<uint32_t>(__shfl(static_cast<int32_t>(bits & 0xFFFFFFFFull), lane, WARP_SIZE));
+  const uint32_t hi = static_cast<uint32_t>(__shfl(static_cast<int32_t>(bits >> 32), lane, WARP_SIZE));
+  return static_cast<int64_t>((static_cast<uint64_t>(hi) << 32) | lo);
+#else
+  return __shfl_sync(FULL_WARP_MASK, value, lane);
+#endif
+}
+
 constexpr int64_t HASH_DELETED = -2;
-constexpr int32_t COMPACT_HASH_BITS = 13;
+constexpr int32_t COMPACT_HASH_BITS = 14;
 constexpr int32_t COMPACT_HASH_MASK = (1 << COMPACT_HASH_BITS) - 1;
 constexpr int32_t COMPACT_APPROX_CLAIM_FLAG = int32_t{1} << 29;
 constexpr int32_t COMPACT_APPROX_ADMIT_FLAG = int32_t{1} << 30;
@@ -363,7 +392,7 @@ __device__ __forceinline__ void transfer_item_warp(int32_t lane_id, const void* 
 
 __device__ __forceinline__ int first_set_lane(BallotMask mask) {
 #ifdef USE_ROCM
-  return __ffsll(mask) - 1;
+  return __ffsll(static_cast<unsigned long long>(mask)) - 1;
 #else
   return __ffs(mask) - 1;
 #endif
@@ -414,7 +443,7 @@ __device__ __forceinline__ bool try_get_extra_page_device_loc(
 // Flatten all speculative steps. Each lane resolves one occurrence; the warp
 // cooperatively copies only lanes that won a unique-miss claim.
 template <int BLOCK_SIZE, int NUM_TOP_K, int HOT_BUFFER_SIZE, int ITEM_SIZE_BYTES, int NUM_STEPS, bool RecordMissPlan>
-__global__ void load_cache_to_device_buffer_spec_gather_kernel(
+__global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_gather_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ device_buffer_tokens,
     const int64_t* __restrict__ host_cache_locs,
@@ -513,8 +542,9 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     const int32_t lanes_per_step = static_cast<int32_t>(NUM_TOP_K / total_warps);
     if (lanes_per_step > 0 && NUM_STEPS * lanes_per_step <= WARP_SIZE) {
       lookup_owner_lane = lane_id % lanes_per_step;
-      const int32_t owner_token = __shfl_sync(FULL_WARP_MASK, token, lookup_owner_lane);
-      const int32_t owner_needs_lookup = __shfl_sync(FULL_WARP_MASK, needs_cache_lookup ? 1 : 0, lookup_owner_lane);
+      const int32_t owner_token = hcu_hisparse_spec_shfl_i32(token, lookup_owner_lane);
+      const int32_t owner_needs_lookup =
+          hcu_hisparse_spec_shfl_i32(needs_cache_lookup ? 1 : 0, lookup_owner_lane);
       reuse_owner_loc =
           needs_cache_lookup && lane_id != lookup_owner_lane && owner_needs_lookup != 0 && owner_token == token;
     }
@@ -569,8 +599,8 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     }
   }
 
-  const int32_t owner_loc = __shfl_sync(FULL_WARP_MASK, loc, lookup_owner_lane);
-  const int32_t owner_cache_slot = __shfl_sync(FULL_WARP_MASK, cache_slot, lookup_owner_lane);
+  const int32_t owner_loc = hcu_hisparse_spec_shfl_i32(loc, lookup_owner_lane);
+  const int32_t owner_cache_slot = hcu_hisparse_spec_shfl_i32(cache_slot, lookup_owner_lane);
   if (reuse_owner_loc) {
     loc = owner_loc;
     cache_slot = owner_cache_slot;
@@ -584,15 +614,15 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     req_top_k_device_locs[occ] = loc;
   }
 
-  BallotMask copy_mask = __ballot_sync(FULL_WARP_MASK, copy_owner);
+  BallotMask copy_mask = hcu_hisparse_spec_ballot(copy_owner);
   while (copy_mask != 0) {
     const int owner_lane = first_set_lane(copy_mask);
-    const int32_t copy_token = __shfl_sync(FULL_WARP_MASK, token, owner_lane);
-    const int32_t copy_loc = __shfl_sync(FULL_WARP_MASK, loc, owner_lane);
-    const int64_t copy_src_loc = __shfl_sync(FULL_WARP_MASK, src_loc, owner_lane);
+    const int32_t copy_token = hcu_hisparse_spec_shfl_i32(token, owner_lane);
+    const int32_t copy_loc = hcu_hisparse_spec_shfl_i32(loc, owner_lane);
+    const int64_t copy_src_loc = hcu_hisparse_spec_shfl_i64(src_loc, owner_lane);
     if (copy_token >= 0 && copy_loc >= 0 && copy_src_loc >= 0) {
       if constexpr (RecordMissPlan) {
-        const int32_t copy_miss_idx = __shfl_sync(FULL_WARP_MASK, miss_idx, owner_lane);
+        const int32_t copy_miss_idx = hcu_hisparse_spec_shfl_i32(miss_idx, owner_lane);
         if (lane_id == owner_lane) {
           miss_src_out[bid * plan_stride + copy_miss_idx] = copy_src_loc;
           miss_dst_out[bid * plan_stride + copy_miss_idx] = copy_loc;
@@ -607,7 +637,7 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
 }
 
 template <int NUM_TOP_K, int HOT_BUFFER_SIZE, int ITEM_SIZE_BYTES, int NUM_STEPS, bool RecordMissPlan, bool USE_PDL>
-__global__ void load_cache_to_device_buffer_spec_commit_kernel(
+__global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ top_k_device_locs,
     int32_t* __restrict__ device_buffer_tokens,
@@ -859,14 +889,14 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
       }
     }
 
-    BallotMask copy_mask = __ballot_sync(FULL_WARP_MASK, copy_owner);
+    BallotMask copy_mask = hcu_hisparse_spec_ballot(copy_owner);
     while (copy_mask != 0) {
       const int owner_lane = first_set_lane(copy_mask);
-      const int64_t src_loc = __shfl_sync(FULL_WARP_MASK, copy_src_loc, owner_lane);
-      const int32_t dst_loc = __shfl_sync(FULL_WARP_MASK, copy_dst_loc, owner_lane);
+      const int64_t src_loc = hcu_hisparse_spec_shfl_i64(copy_src_loc, owner_lane);
+      const int32_t dst_loc = hcu_hisparse_spec_shfl_i32(copy_dst_loc, owner_lane);
       if (src_loc >= 0 && dst_loc >= 0) {
         if constexpr (RecordMissPlan) {
-          const int32_t miss_idx = __shfl_sync(FULL_WARP_MASK, unique_idx, owner_lane);
+          const int32_t miss_idx = hcu_hisparse_spec_shfl_i32(unique_idx, owner_lane);
           if (lane_id == owner_lane) {
             miss_src_out[bid * plan_stride + miss_idx] = src_loc;
             miss_dst_out[bid * plan_stride + miss_idx] = dst_loc;
@@ -957,9 +987,9 @@ void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView miss_count_out) {
   using namespace host;
 
-  static_assert(NUM_STEPS > 1 && NUM_STEPS <= 4, "HiSparse speculative swap requires 2-4 steps.");
+  static_assert(NUM_STEPS >= 1 && NUM_STEPS <= 8, "HiSparse speculative swap requires 1-8 steps.");
   static_assert(NUM_TOP_K >= 1024, "HiSparse speculative swap requires top_k >= 1024.");
-  static_assert(NUM_STEPS * NUM_TOP_K <= 8192, "HiSparse speculative swap supports at most 8192 occurrences.");
+  static_assert(NUM_STEPS * NUM_TOP_K <= 16384, "HiSparse speculative swap supports at most 16384 occurrences.");
 
   const int64_t bs = top_k_tokens.shape()[0];
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;
@@ -1048,6 +1078,7 @@ void load_cache_to_device_buffer_spec(
   TensorMatcher({bs}).with_dtype<int64_t>().with_device(cuda_device).verify(req_pool_indices);
   TensorMatcher({bs * NUM_STEPS}).with_dtype<int32_t>().with_device(cuda_device).verify(seq_lens);
   const auto device = cuda_device.unwrap();
+  const void* const host_cache_k_ptr = runtime::get_device_accessible_ptr(host_cache_k);
 
   const uint32_t tiles = static_cast<uint32_t>((total_occurrences + BLOCK_SIZE - 1) / BLOCK_SIZE);
   LaunchKernel(dim3(static_cast<uint32_t>(bs), tiles), BLOCK_SIZE, device)(
@@ -1062,7 +1093,7 @@ void load_cache_to_device_buffer_spec(
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
       static_cast<const int64_t*>(host_cache_locs.data_ptr()),
       static_cast<int32_t*>(device_buffer_locs.data_ptr()),
-      host_cache_k.data_ptr(),
+      host_cache_k_ptr,
       device_buffer_k.data_ptr(),
       static_cast<int32_t*>(top_k_device_locs.data_ptr()),
       static_cast<const int64_t*>(req_pool_indices.data_ptr()),
@@ -1094,7 +1125,7 @@ void load_cache_to_device_buffer_spec(
           static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
           static_cast<int32_t*>(device_buffer_locs.data_ptr()),
           static_cast<const int64_t*>(host_cache_locs.data_ptr()),
-          host_cache_k.data_ptr(),
+          host_cache_k_ptr,
           device_buffer_k.data_ptr(),
           static_cast<const int64_t*>(req_pool_indices.data_ptr()),
           cache_state,

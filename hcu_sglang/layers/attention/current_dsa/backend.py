@@ -2452,7 +2452,9 @@ class DeepseekSparseAttnBackend(
                 )
 
         # todo hisparse: to cover more backends
-        if self.hisparse_coordinator is not None:
+        if self.hisparse_coordinator is not None and not getattr(
+            self, "dfly_hisparse_pretranslated", False
+        ):
             if forward_batch.forward_mode.is_target_verify():
                 num_reqs = forward_batch.req_pool_indices.shape[0]
                 num_steps = self.speculative_num_draft_tokens
@@ -2465,7 +2467,7 @@ class DeepseekSparseAttnBackend(
                     grouped_topk_indices,
                     layer.layer_id,
                 ).view(num_reqs * num_steps, -1)
-            else:
+            elif topk_transform_method == TopkTransformMethod.PAGED:
                 # flash_mla_sparse_fwd / tilelang require int32 page indices.
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1
@@ -2579,6 +2581,12 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
+                    if self.hisparse_coordinator is not None:
+                        page_table_1_flattened = (
+                            self.token_to_kv_pool.translate_loc_to_hisparse_device(
+                                page_table_1_flattened
+                            ).to(torch.int32)
+                        )
                     page_table_1_flattened = self._translate_main_kv_loc_to_compact(
                         page_table_1_flattened
                     )

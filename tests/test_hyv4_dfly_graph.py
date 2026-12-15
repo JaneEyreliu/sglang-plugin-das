@@ -121,7 +121,7 @@ class VerifyMetadataTests(unittest.TestCase):
             return NS(logits_output=NS(hidden_states=torch.ones(1, 3)),
                       next_token_ids=torch.tensor([12]))
         obj = NS(device="cpu", target_worker=NS(forward_batch_generation=target),
-                 model_runner=NS(), seed_graph=None,
+                 model_runner=NS(hisparse_coordinator=None), seed_graph=None,
                  state=NS(write=lambda **kwargs: seen.append(kwargs)),
                  _topk_capture=torch.ones(1, 1, 2))
         scope = dict(torch=torch, CaptureHiddenMode=NS(LAST="last"),
@@ -157,7 +157,7 @@ class VerifyMetadataTests(unittest.TestCase):
                         return output
                     obj = NS(block_size=7, device="cpu", dfly_config=NS(mask_token_id=0),
                              _block_offsets=torch.arange(7), target_worker=NS(model_runner=NS(decode_cuda_graph_runner=object())),
-                             model_runner=NS(req_to_token_pool=NS(req_to_token=None)))
+                             model_runner=NS(hisparse_coordinator=None, req_to_token_pool=NS(req_to_token=None)))
                     scope = dict(torch=torch, DFlashVerifyInput=Verify,
                                  CaptureHiddenMode=NS(FULL="full"),
                                  ForwardBatch=NS(init_new=init_new),
@@ -203,7 +203,7 @@ class VerifyMetadataTests(unittest.TestCase):
                 mod = types.ModuleType(name)
                 mod.__dict__.update(attrs)
                 modules[name] = mod
-            runner = NS(decode_cuda_graph_runner=None, req_to_token_pool=NS(req_to_token=None))
+            runner = NS(hisparse_coordinator=None, decode_cuda_graph_runner=None, req_to_token_pool=NS(req_to_token=None))
             obj = NS(block_size=7, device="cpu", dfly_config=NS(mask_token_id=0),
                      _block_offsets=torch.arange(7), model_runner=runner,
                      target_worker=NS(model_runner=runner))
@@ -233,7 +233,7 @@ class VerifyMetadataTests(unittest.TestCase):
                 def prepare_for_verify(self, batch, target):
                     return self.forward, allowed
             obj = NS(device="cpu", block_size=7,
-                     model_runner=NS(),
+                     model_runner=NS(hisparse_coordinator=None),
                      _target_worker=NS(forward_batch_generation=lambda **kw: calls.append(kw)))
             scope = dict(torch=torch,
                          get_parallel=lambda: NS(attn_dp_enabled=True), DFlashVerifyInput=Verify,
@@ -248,7 +248,7 @@ class GraphConfigTests(unittest.TestCase):
     def test_graph_requires_dp8_but_allows_skip_all_gather(self):
         for dp, skip in ((1, False), (8, False), (8, True)):
             cfg = NS(
-                disable_cuda_graph=False, enable_dp_attention=True, attn_dp_size=dp,
+                disable_cuda_graph=False, enable_hisparse=False, enable_dp_attention=True, attn_dp_size=dp,
                 pp_size=1, attn_cp_size=1, dcp_size=1, model_path="test",
                 trust_remote_code=False, revision=None, disaggregation_mode="decode",
                 enable_lora=False, kv_cache_dtype="fp8_e4m3", dtype="bfloat16",

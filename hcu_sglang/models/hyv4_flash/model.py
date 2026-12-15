@@ -134,6 +134,19 @@ def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style
     )
 
 
+def _logical_kv_pool_capacity(pool) -> int:
+    return max(pool.size, getattr(pool, "index_buf_size", pool.size)) + 2 * pool.page_size + 1
+
+
+def _hisparse_active(forward_batch: ForwardBatch) -> bool:
+    if getattr(forward_batch, "hisparse_coordinator", None) is not None:
+        return True
+    try:
+        return getattr(get_attn_backend(), "hisparse_coordinator", None) is not None
+    except Exception:
+        return False
+
+
 class _MRopePositionStore:
     def __init__(self, section):
         self.section = tuple(section)
@@ -142,7 +155,7 @@ class _MRopePositionStore:
     def write(self, positions: torch.Tensor, out_cache_loc: torch.Tensor):
         if self.buffer is None:
             pool = get_token_to_kv_pool()
-            slots = pool.size + 2 * pool.page_size + 1
+            slots = _logical_kv_pool_capacity(pool)
             self.buffer = torch.zeros(
                 (slots, 3), dtype=torch.int32, device=positions.device
             )
@@ -185,6 +198,14 @@ class _RowLayout:
         self.row_to_batch = row_to_batch
         self.metadata = metadata
         self.num_rows = num_rows
+        self._zero_ragged_offsets: Optional[torch.Tensor] = None
+
+    def zero_ragged_offsets(self) -> torch.Tensor:
+        if self._zero_ragged_offsets is None:
+            self._zero_ragged_offsets = torch.zeros(
+                self.num_rows, dtype=torch.int64, device=self.positions.device
+            )
+        return self._zero_ragged_offsets
 
     @property
     def max_tokens(self) -> int:
@@ -231,6 +252,21 @@ def _ragged_offsets(layout: "_RowLayout") -> Optional[torch.Tensor]:
     return offsets.to(torch.int64).contiguous()
 
 
+def _indexer_ragged_offsets(
+    layout: "_RowLayout", forward_batch: ForwardBatch
+) -> Optional[torch.Tensor]:
+    offsets = _ragged_offsets(layout)
+    if offsets is not None:
+        return offsets
+    mode = forward_batch.forward_mode
+    if (
+        getattr(layout.metadata, "force_unfused_topk", False)
+        or _hisparse_active(forward_batch)
+    ) and (mode.is_decode() or mode.is_target_verify()):
+        return layout.zero_ragged_offsets()
+    return None
+
+
 class FlashWindowIndexer(nn.Module):
     """Selects the causal window of a sliding-window layer."""
 
@@ -256,7 +292,7 @@ class FlashWindowIndexer(nn.Module):
             layout.positions.contiguous(),
             layout.metadata.get_page_table_64(),
             layout.row_to_batch.contiguous(),
-            _ragged_offsets(layout),
+            _indexer_ragged_offsets(layout, forward_batch),
             self.window,
             self.index_topk,
         )
@@ -349,7 +385,7 @@ class FlashIndexPool(nn.Module):
     def _raw_key_buffer(self, device) -> torch.Tensor:
         if self._raw_keys is None:
             pool = get_token_to_kv_pool()
-            slots = pool.size + 2 * pool.page_size + 1
+            slots = _logical_kv_pool_capacity(pool)
             self._raw_keys = torch.zeros(
                 (slots, INDEX_DIM), dtype=torch.bfloat16, device=device
             )
@@ -492,9 +528,31 @@ class FlashIndexPool(nn.Module):
             first_positions = self.rope_store.buffer[member_slots[:, 0]]
         self._pool_groups(member_slots, first_positions, write_slots)
 
-    def _capture_dfly_topk(self, indices, forward_batch):
+    def _capture_dfly_topk(
+        self,
+        indices,
+        forward_batch,
+        layout: "_RowLayout",
+        logical_extend_last: Optional[torch.Tensor] = None,
+    ):
         mode = forward_batch.forward_mode
         capture = self.dfly_topk_capture
+        if _hisparse_active(forward_batch):
+            if mode.is_target_verify() or mode.is_decode():
+                capture[: indices.shape[0]].copy_(indices)
+            elif mode.is_extend():
+                if logical_extend_last is not None:
+                    capture[: logical_extend_last.shape[0]].copy_(logical_extend_last)
+                else:
+                    lens = forward_batch.extend_seq_lens.to(torch.int64)
+                    last = torch.cumsum(lens, 0) - 1
+                    raw = indices[last]
+                    offsets = _ragged_offsets(layout)
+                    if offsets is not None:
+                        off = offsets[last].unsqueeze(1)
+                        raw = torch.where(raw >= 0, raw - off, -1).to(torch.int32)
+                    capture[: last.shape[0]].copy_(raw)
+            return
         if mode.is_target_verify():
             capture[: indices.shape[0]].copy_(indices)
         elif mode.is_extend():
@@ -506,7 +564,14 @@ class FlashIndexPool(nn.Module):
             seeds = get_attn_backend().prepare_mtp_seed_indices(indices, mode)
             capture[: indices.shape[0]].copy_(seeds)
 
-    def _select(self, layout: "_RowLayout", q_fp8, weights, decode: bool):
+    def _select(
+        self,
+        layout: "_RowLayout",
+        q_fp8,
+        weights,
+        decode: bool,
+        forward_batch: ForwardBatch,
+    ):
         """Top groups strictly before each query's group, expanded to tokens, plus
         the query's own group up to the query, packed at the front."""
         positions = layout.positions
@@ -552,15 +617,39 @@ class FlashIndexPool(nn.Module):
             for begin in range(0, rows, chunk):
                 end = min(rows, begin + chunk)
                 values[begin:end], picked[begin:end] = score(begin, end)
-        return indexpool_kernels.indexpool_expand(
+        offsets = _indexer_ragged_offsets(layout, forward_batch)
+        indices = indexpool_kernels.indexpool_expand(
             picked,
             values,
             positions,
             pages,
             row_to_batch,
-            _ragged_offsets(layout),
+            offsets,
             self.index_topk,
         )
+        logical_extend_last = None
+        if (
+            self.dfly_topk_capture is not None
+            and not decode
+            and _hisparse_active(forward_batch)
+            and offsets is None
+            and forward_batch.forward_mode.is_extend()
+        ):
+            lens = forward_batch.extend_seq_lens.to(torch.int64)
+            last = torch.cumsum(lens, 0) - 1
+            zero_off = torch.zeros(
+                last.shape[0], dtype=torch.int64, device=positions.device
+            )
+            logical_extend_last = indexpool_kernels.indexpool_expand(
+                picked[last].contiguous(),
+                values[last].contiguous(),
+                positions[last].contiguous(),
+                pages,
+                row_to_batch[last].contiguous(),
+                zero_off,
+                self.index_topk,
+            )
+        return indices, logical_extend_last
 
     def _query_rope_positions(self, positions, layout: "_RowLayout"):
         if self.rope_store is None:
@@ -597,11 +686,18 @@ class FlashIndexPool(nn.Module):
             self.num_heads,
             mrope_section=self.mrope_section,
         )
-        indices = self._select(
-            layout, q_fp8, weights, decode=forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify()
+        indices, logical_extend_last = self._select(
+            layout,
+            q_fp8,
+            weights,
+            decode=forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify(),
+            forward_batch=forward_batch,
         )
         if self.dfly_topk_capture is not None:
-            self._capture_dfly_topk(indices, forward_batch)
+            self._capture_dfly_topk(
+                indices, forward_batch, layout, logical_extend_last=logical_extend_last
+            )
         return indices
 
 

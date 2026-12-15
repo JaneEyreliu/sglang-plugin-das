@@ -219,6 +219,8 @@ class HYV4FlashDFly(nn.Module):
         self.draft_rows: Optional[torch.Tensor] = None
         self.draft_counts: Optional[torch.Tensor] = None
         self.candidates_out: Optional[torch.Tensor] = None
+        self._dfly_hist_device: Optional[torch.Tensor] = None
+        self._dfly_row_arange: Optional[torch.Tensor] = None
         self._flashmla_metadata_cache: dict[tuple[int, int], object] = {}
 
     def bind_target(self, embed_tokens, lm_head) -> None:
@@ -237,6 +239,20 @@ class HYV4FlashDFly(nn.Module):
         self.draft_rows = draft_rows
         self.draft_counts = draft_counts
         self.candidates_out = candidates_out
+        max_bs = max(draft_rows.shape[1] // self.dfly_config.block_size, 1)
+        self._dfly_hist_device = torch.full(
+            (
+                self.dfly_config.num_layers,
+                max_bs,
+                self.dfly_config.target_index_topk,
+            ),
+            -1,
+            dtype=torch.int32,
+            device=draft_rows.device,
+        )
+        self._dfly_row_arange = torch.arange(
+            max_bs, dtype=torch.int64, device=draft_rows.device
+        )
         for i, layer in enumerate(self.layers):
             layer.indexer.rows = draft_rows[i]
 
@@ -250,20 +266,49 @@ class HYV4FlashDFly(nn.Module):
         width = self.dfly_config.block_size
         bs = num_rows // width
         req_pool_indices = forward_batch.req_pool_indices[:bs]
-        build_draft_topk(
-            state_topk=self.state.topk,
-            req_pool_indices=req_pool_indices,
-            verify_slots=forward_batch.out_cache_loc[:num_rows].view(bs, width),
-            out_rows=self.draft_rows,
-            out_counts=self.draft_counts,
-        )
         backend = get_attn_backend()
+        hisparse_coordinator = getattr(backend, "hisparse_coordinator", None)
+        if hisparse_coordinator is not None:
+            if bs > 0:
+                prefix_lens = forward_batch.seq_lens[:bs].to(torch.int32)
+                for i, target_layer_id in enumerate(self.dfly_config.target_kv_layers):
+                    hist_logical = self.state.topk[i, req_pool_indices]
+                    hist_dev = hisparse_coordinator.spec_swap.swap_in(
+                        req_pool_indices,
+                        prefix_lens,
+                        hist_logical.unsqueeze(1),
+                        target_layer_id,
+                    ).squeeze(1)
+                    self._dfly_hist_device[i, :bs].copy_(hist_dev)
+                verify_slots = backend.token_to_kv_pool.translate_loc_to_hisparse_device(
+                    forward_batch.out_cache_loc[:num_rows]
+                ).view(bs, width)
+                build_draft_topk(
+                    state_topk=self._dfly_hist_device,
+                    req_pool_indices=self._dfly_row_arange[:bs],
+                    verify_slots=verify_slots,
+                    out_rows=self.draft_rows,
+                    out_counts=self.draft_counts,
+                )
+        else:
+            build_draft_topk(
+                state_topk=self.state.topk,
+                req_pool_indices=req_pool_indices,
+                verify_slots=forward_batch.out_cache_loc[:num_rows].view(bs, width),
+                out_rows=self.draft_rows,
+                out_counts=self.draft_counts,
+            )
         metadata = backend.forward_metadata
         fused_topk = backend.use_fused_topk
         decode_impl = backend.dsa_decode_impl
         fp8_draft = getattr(backend, "dfly_fp8_draft", False)
         fp8_tokens_per_request = getattr(backend, "dfly_fp8_tokens_per_request", 1)
         prev_dfly_kv_topk = getattr(backend, "dfly_flashmla_kv_topk", None)
+        prev_hisparse_pretranslated = getattr(
+            backend, "dfly_hisparse_pretranslated", False
+        )
+        if hisparse_coordinator is not None:
+            backend.dfly_hisparse_pretranslated = True
         draft_topk = self.draft_rows.shape[-1]
         use_dfly_flashmla_kv = (
             num_rows > 0
@@ -326,6 +371,7 @@ class HYV4FlashDFly(nn.Module):
             backend.dfly_fp8_draft = fp8_draft
             backend.dfly_fp8_tokens_per_request = fp8_tokens_per_request
             backend.dfly_flashmla_kv_topk = prev_dfly_kv_topk
+            backend.dfly_hisparse_pretranslated = prev_hisparse_pretranslated
         block_ids[:, 1:] = drafts
         self.candidates_out[:num_rows].copy_(input_ids)
 

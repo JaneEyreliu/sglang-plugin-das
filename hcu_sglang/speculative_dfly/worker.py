@@ -384,6 +384,12 @@ class DFlyWorkerV2(BaseSpecWorker):
                 dtype=torch.int64,
                 device=self.device,
             )
+        coordinator = (
+            getattr(batch, "hisparse_coordinator", None)
+            or self.model_runner.hisparse_coordinator
+        )
+        if coordinator is not None:
+            batch.hisparse_coordinator = coordinator
         with seed_graph_context(self.seed_graph if use_graph else None):
             with torch.profiler.record_function("DFLY_PD_SEED_GRAPH" if use_graph else "DFLY_PD_SEED_EAGER"):
                 result = self.target_worker.forward_batch_generation(
@@ -432,6 +438,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         if plan is not None and plan.is_seed_graph:
             return self._forward_seed_idle(batch, on_publish)
         if get_parallel().attn_dp_enabled:
+            coordinator = self.model_runner.hisparse_coordinator
+            if coordinator is not None:
+                coordinator.num_real_reqs.zero_()
             verify_input = DFlashVerifyInput(
                 draft_token=torch.empty((0,), dtype=torch.int64, device=self.device),
                 positions=torch.empty((0,), dtype=torch.int64, device=self.device),
@@ -510,6 +519,22 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch, draft_input, candidates, logits_output.next_token_logits
         )
         out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
+        coordinator = (
+            getattr(batch, "hisparse_coordinator", None)
+            or self.model_runner.hisparse_coordinator
+        )
+        if coordinator is not None:
+            steps = self._block_offsets[None, :]
+            row_starts = (
+                torch.arange(bs, dtype=torch.int64, device=self.device)[:, None]
+                * width
+            )
+            accept_indices = torch.where(
+                steps < commit_lens[:, None], row_starts + steps, -1
+            )
+            coordinator.commit_spec_accept_tokens(
+                batch=batch, accept_indices=accept_indices
+            )
         if self._simulate_acceptance is not None and self._simulate_acceptance[2] == "fixed":
             out_tokens.fill_(100)
         new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
@@ -558,6 +583,14 @@ class DFlyWorkerV2(BaseSpecWorker):
             draft_token_num=width,
             device=self.device,
         )
+        coordinator = (
+            getattr(batch, "hisparse_coordinator", None)
+            or self.model_runner.hisparse_coordinator
+        )
+        if coordinator is not None:
+            batch.hisparse_coordinator = coordinator
+            coordinator.prepare_spec_verify(batch)
+            coordinator.num_real_reqs.fill_(bs)
         verify_input = DFlashVerifyInput(
             draft_token=block_ids.view(-1),
             positions=positions.view(-1),

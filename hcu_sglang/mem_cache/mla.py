@@ -185,6 +185,11 @@ def around_write_mla_kv_buffer(
         )
         if loc.numel() == 0:
             return None
+        if hasattr(pool, "full_to_hisparse_device_index_mapping"):
+            from hcu_sglang.layers.attention.hisparse import enabled as hisparse_enabled
+
+            if hisparse_enabled():
+                loc = loc.clamp_min(0)
         _write_lightop(cache_k_nope, cache_k_rope, dst_buffer, loc)
         return None
 

@@ -6097,3 +6097,15 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 从同一上游提交单独移植 `hidden_capture_consensus.py` 和 `ForwardBatchMethods.init_new` 的调用。Prefill 启用 CP 且 HCU 使用 Gloo 时，各 rank 先用一个 int32 标志确认捕获层列表是否变化。全部未变时复用已协商的层号，有变化时重新收集各 rank 的列表。缓存按模型实例和通信组隔离，发现层号冲突时清空缓存并报错。缓存只保存层号，不保存隐藏状态张量。Decode 沿用原路径。
 
 运行 `python3 tests/runtime/pd_hidden_capture_consensus.py`，2 个 CPU 进程各通过 14 个用例。另用 8 个 Gloo 进程对比 `c62b23b` 和移植后的 `init_new` 捕获层分支，每个 rank 的 9 组结果一致，覆盖单 rank 变化、冲突及恢复。3 次缓存命中均省去对象收集，仍保留一次标志归约。另检查了 Decode 不进入该分支。P/D 在途队列、元数据与 DFLY seed 回归通过 20 项，跳过 1 项 GPU 用例。未验证整模型精度、Graph 和端到端收益。
+
+## 2026-12-15 HY4-Flash 1P1D 与 DFLY HiSparse
+
+本次在个人分支 `feat/hy4` 的 `307c8c2` 上整合三个改动，保留已有 PD seed、MLA 写入和 CP 通信优化。适用范围为 SGLang 0.5.22、HCU 和提供 HY4-Flash 算子的配套 adapter。
+
+1. gfx936 默认通过 adapter 加载指定 FlashMLA 算子，其他 HCU 仍走原生实现。`HCU_FLASHMLA_USE_ADAPTER` 可显式指定路径。
+2. Prefill 支持 CP8/EP8 与 dense TP1 或 TP8。Decode 支持 DP8/EP8、DeepEP low latency 和 DFLY Decode Graph。低延迟通信对小于 2048 的隐藏维度补齐，返回时裁剪。存在 Engram 集合通信时，图选择和加载共用各 DP rank 的 token 计数，避免各自选择不同尺寸。
+3. HiSparse 适用于 FP8 E4M3、page size 64、禁用 radix cache、DCP1 和 PP1。Prefill CP 端不开启 HiSparse。Decode 端按逻辑位置解析设备槽，DFLY 草稿与验证共用换入状态，提交接受前缀并双缓冲备份。同步更新 Hook 目标清单和离线测试。
+
+本次检查包括 `python3 ci/l0_gate.py`、CP/DP 配置及图状态恢复等 7 项定向测试。WSL CPU 环境运行 `test_hy*` 时，原基线 130 项中 33 项报错、30 项跳过，整合后 141 项中 36 项报错、30 项跳过。原报错项仍在，新增 3 项涉及 Triton、SGLang 和 orjson 导入，需在配套环境复核。
+
+在部署容器的独立临时目录使用本次整合源码和配套 adapter 复核，`tests/test_hy4_flash_dfly_hisparse.py` 的 10 项单测全部通过。未重跑模型冒烟、精度、六档压测或真实多卡 Graph。此前长上下文压测存在 KV 传输失败和空输出被计入完成数的问题，不能据此确认性能或容量收益。此次不包含 Mooncake 失败恢复、压测统计修复或 SWA 常驻优化。

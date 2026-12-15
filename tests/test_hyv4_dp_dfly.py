@@ -153,8 +153,8 @@ class DFlyDPTests(unittest.TestCase):
         def seed(indices, incoming_mode):
             calls.append((indices, incoming_mode))
             return indices + 100
-        scope = dict(torch=torch, get_attn_backend=lambda: SimpleNamespace(prepare_mtp_seed_indices=seed))
-        extract("hcu_sglang/models/hyv4_flash/model.py", "FlashIndexPool", "_capture_dfly_topk", scope)(SimpleNamespace(dfly_topk_capture=output), ids, SimpleNamespace(forward_mode=mode))
+        scope = dict(torch=torch, _hisparse_active=lambda batch: False, get_attn_backend=lambda: SimpleNamespace(prepare_mtp_seed_indices=seed))
+        extract("hcu_sglang/models/hyv4_flash/model.py", "FlashIndexPool", "_capture_dfly_topk", scope)(SimpleNamespace(dfly_topk_capture=output), ids, SimpleNamespace(forward_mode=mode), None)
         self.assertEqual(len(calls), 1)
         self.assertIs(calls[0][0], ids)
         torch.testing.assert_close(output[:2], ids + 100)
@@ -176,7 +176,7 @@ class DFlyDPTests(unittest.TestCase):
                      CaptureHiddenMode=SimpleNamespace(FULL="full"), GenerationBatchResult=lambda **kw: SimpleNamespace(**kw),
                      make_draft_input_v2=lambda **kw: SimpleNamespace(**kw))
         obj = SimpleNamespace(device="cpu", block_size=7, _target_worker=SimpleNamespace(forward_batch_generation=target_forward))
-        obj.model_runner = SimpleNamespace()
+        obj.model_runner = SimpleNamespace(hisparse_coordinator=None)
         result = extract("hcu_sglang/speculative_dfly/worker.py", "DFlyWorkerV2", "_forward_idle", scope)(obj, batch, lambda x: calls.append(("publish", x)))
         self.assertEqual([x[0] for x in calls], ["prepare", "target", "publish"])
         self.assertIs(calls[0][1], batch)

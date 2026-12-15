@@ -81,9 +81,17 @@ class DFlyAlgorithm(CustomSpecAlgo):
         if width is None:
             if hf is None:
                 hf = get_config(cfg.model_path, trust_remote_code=cfg.trust_remote_code, revision=cfg.revision)
-            width = getattr(hf, "dfly_block_size", 6)
+            width = getattr(hf, "dfly_block_size", None)
+            if width is None:
+                spec_cfg = getattr(hf, "speculative_config", None)
+                if isinstance(spec_cfg, dict) and spec_cfg.get("num_speculative_tokens"):
+                    width = int(spec_cfg["num_speculative_tokens"]) + 1
+                else:
+                    width = 6
         if not 2 <= int(width) <= 17:
             raise ValueError("DFLY block width must be between 2 and 17")
+        if cfg.enable_hisparse and not 2 <= int(width) <= 8:
+            raise ValueError("DFLY with HiSparse requires block width between 2 and 8")
         server_args.speculative_num_steps = 1
         server_args.speculative_eagle_topk = 1
         server_args.speculative_num_draft_tokens = int(width)

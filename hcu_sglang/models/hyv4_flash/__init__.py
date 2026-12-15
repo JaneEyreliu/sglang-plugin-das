@@ -48,19 +48,23 @@ def flash_defaults(server_args, hf_config):
     from hcu_sglang.speculative_dfly import check_dfly_support
 
     check_dfly_support(cfg, "HY4-Flash")
+    if cfg.enable_hisparse:
+        if cfg.kv_cache_dtype != "fp8_e4m3":
+            raise ValueError("HY4-Flash HCU HiSparse requires --kv-cache-dtype fp8_e4m3")
+        if not cfg.disable_radix_cache:
+            raise ValueError("HY4-Flash HCU HiSparse requires --disable-radix-cache")
     pd_mode = cfg.disaggregation_mode in ("prefill", "decode")
     if pd_mode and cfg.disaggregation_transfer_backend not in ("mooncake", "fake"):
         raise ValueError("HY4-Flash HCU PD requires the mooncake or fake transfer backend")
     pd_supported = (
         cfg.disaggregation_mode == "null"
         or (cfg.disaggregation_mode == "prefill" and cfg.enable_prefill_cp)
-        or (cfg.disaggregation_mode == "decode" and dp_enabled)
+        or (cfg.disaggregation_mode == "decode" and (dp_enabled or cfg.enable_hisparse))
     )
     unsupported = {
         "speculative decoding": cfg.speculative_algorithm not in (None, "DFLY"),
         "DCP": cfg.dcp_size > 1,
         "HiCache": cfg.enable_hierarchical_cache,
-        "HiSparse": cfg.enable_hisparse,
         "PD": not pd_supported,
         "MoE A2A": cfg.moe_a2a_backend != "none" and not (cfg.enable_prefill_cp or dp_enabled),
         "PP": cfg.pp_size > 1,
