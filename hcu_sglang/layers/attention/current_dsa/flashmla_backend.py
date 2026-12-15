@@ -4,14 +4,36 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import import_module
+import os
 from typing import Any, Callable, Optional
 
 import torch
 
+_HCU_ADAPTER_OPS = {
+    "flash_mla_sparse_fwd": "sgl_kernel.flash_mla_sparse",
+    "get_mla_metadata": "sgl_kernel.flash_mla",
+    "flash_mla_with_kvcache": "sgl_kernel.flash_mla",
+}
+
+
+@lru_cache(maxsize=1)
+def _use_hcu_adapter_flashmla() -> bool:
+    override = os.getenv("HCU_FLASHMLA_USE_ADAPTER")
+    if override is not None:
+        return override == "1"
+    if not torch.cuda.is_available():
+        return False
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
+    return arch.split(":", 1)[0] == "gfx936"
+
 
 def get_flashmla_op(name: str, *, is_hcu: bool) -> Callable[..., Any]:
-    module_name = "flash_mla.flash_mla_interface" if is_hcu else "sgl_kernel.flash_mla"
+    if is_hcu and name in _HCU_ADAPTER_OPS and _use_hcu_adapter_flashmla():
+        module_name = _HCU_ADAPTER_OPS[name]
+    else:
+        module_name = "flash_mla.flash_mla_interface" if is_hcu else "sgl_kernel.flash_mla"
     return getattr(import_module(module_name), name)
 
 
