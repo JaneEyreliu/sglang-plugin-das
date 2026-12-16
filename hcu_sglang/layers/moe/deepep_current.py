@@ -461,6 +461,94 @@ def _ll_padded_hidden_size(hidden_size: int) -> int:
     return hidden_size
 
 
+def _get_ll_masked_hidden_copy_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _ll_masked_hidden_copy_kernel(
+        src_ptr,
+        dst_ptr,
+        masked_m_ptr,
+        stride_se,
+        stride_sr,
+        stride_de,
+        stride_dr,
+        D_COPY: tl.constexpr,
+        D_OUT: tl.constexpr,
+        NUM_ROW_BLOCKS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        e = tl.program_id(0).to(tl.int64)
+        rb = tl.program_id(1)
+        m = tl.load(masked_m_ptr + e).to(tl.int32)
+        if rb >= m:
+            return
+        row = rb
+        while row < m:
+            row64 = row.to(tl.int64)
+            src_row = src_ptr + e * stride_se + row64 * stride_sr
+            dst_row = dst_ptr + e * stride_de + row64 * stride_dr
+            for d0 in tl.static_range(0, D_COPY, BLOCK_D):
+                offs = d0 + tl.arange(0, BLOCK_D)
+                mask = offs < D_COPY
+                val = tl.load(src_row + offs, mask=mask)
+                tl.store(dst_row + offs, val, mask=mask)
+            if D_OUT > D_COPY:
+                zero = tl.zeros((BLOCK_D,), dtype=dst_ptr.dtype.element_ty)
+                for d0 in tl.static_range(D_COPY, D_OUT, BLOCK_D):
+                    offs = d0 + tl.arange(0, BLOCK_D)
+                    mask = offs < D_OUT
+                    tl.store(dst_row + offs, zero, mask=mask)
+            row += NUM_ROW_BLOCKS
+
+    return _ll_masked_hidden_copy_kernel
+
+
+_LL_MASKED_HIDDEN_COPY_KERNEL = None
+
+
+def _ll_masked_hidden_resize(
+    x: torch.Tensor,
+    masked_m: Optional[torch.Tensor],
+    dst_hidden: int,
+) -> torch.Tensor:
+    global _LL_MASKED_HIDDEN_COPY_KERNEL
+    if (
+        masked_m is not None
+        and x.is_cuda
+        and masked_m.is_cuda
+        and x.ndim == 3
+        and x.stride(2) == 1
+        and masked_m.ndim == 1
+        and masked_m.shape[0] == x.shape[0]
+    ):
+        if _LL_MASKED_HIDDEN_COPY_KERNEL is None:
+            _LL_MASKED_HIDDEN_COPY_KERNEL = _get_ll_masked_hidden_copy_kernel()
+        E, C, src_hidden = x.shape
+        out = torch.empty((E, C, dst_hidden), dtype=x.dtype, device=x.device)
+        d_copy = min(src_hidden, dst_hidden)
+        num_row_blocks = 16 if C >= 16 else max(C, 1)
+        _LL_MASKED_HIDDEN_COPY_KERNEL[(E, num_row_blocks)](
+            x,
+            out,
+            masked_m,
+            x.stride(0),
+            x.stride(1),
+            out.stride(0),
+            out.stride(1),
+            D_COPY=d_copy,
+            D_OUT=dst_hidden,
+            NUM_ROW_BLOCKS=num_row_blocks,
+            BLOCK_D=512,
+            num_warps=8,
+        )
+        return out
+    if dst_hidden < x.shape[-1]:
+        return x[..., :dst_hidden].contiguous()
+    return torch.nn.functional.pad(x, (0, dst_hidden - x.shape[-1]))
+
+
 class DeepEPBuffer:
     """Managing facade for the process-wide DeepEP comm buffer; the state
     itself lives on ``ctx.resources`` (one entry per process)."""
@@ -1347,7 +1435,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
 
         padded_hidden = _ll_padded_hidden_size(self.hidden_size)
         if padded_hidden != self.hidden_size and hidden_states.shape[-1] == padded_hidden:
-            hidden_states = hidden_states[..., : self.hidden_size].contiguous()
+            hidden_states = _ll_masked_hidden_resize(
+                hidden_states, masked_m, self.hidden_size
+            )
             if (
                 hidden_states_scale is not None
                 and hidden_states_scale.ndim == 3
@@ -1527,8 +1617,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         padded_hidden = _ll_padded_hidden_size(self.hidden_size)
         if padded_hidden != self.hidden_size and hidden_states.shape[-1] == self.hidden_size:
-            hidden_states = torch.nn.functional.pad(
-                hidden_states, (0, padded_hidden - self.hidden_size)
+            hidden_states = _ll_masked_hidden_resize(
+                hidden_states, self.packed_recv_count, padded_hidden
             )
         hidden_states, event, hook = self._combine_core(
             hidden_states,
