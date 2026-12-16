@@ -14,9 +14,23 @@ from hcu_sglang.layers.attention.current_dsa import mqa_schedule as M
 
 class MQAScheduleTests(unittest.TestCase):
     def test_backend_and_indexer_select_lightop_schedule_provider(self):
-        with patch("hcu_sglang.utils.detection.is_hcu", return_value=True):
-            self.assertIs(B.resolve_paged_mqa_logits_metadata_fn(), A.get_paged_mqa_logits_metadata)
-            self.assertIs(I.resolve_paged_mqa_logits_metadata_fn(), A.get_paged_mqa_logits_metadata)
+        lens = torch.tensor([[7], [65]], dtype=torch.int64)
+        expected = torch.tensor([1, 2], dtype=torch.int32)
+        with patch("hcu_sglang.utils.detection.is_hcu", return_value=True), patch.object(
+            A, "get_paged_mqa_logits_metadata", return_value=expected
+        ) as planner:
+            out_b = B.resolve_paged_mqa_logits_metadata_fn()(lens, 64, 4)
+            out_i = I.resolve_paged_mqa_logits_metadata_fn()(lens, 64, 4)
+        self.assertIs(out_b, expected)
+        self.assertIs(out_i, expected)
+        self.assertEqual(planner.call_count, 2)
+        for call in planner.call_args_list:
+            arg0 = call.args[0]
+            self.assertEqual(arg0.ndim, 1)
+            self.assertEqual(arg0.dtype, torch.int32)
+            self.assertTrue(arg0.is_contiguous())
+            self.assertTrue(torch.equal(arg0, torch.tensor([7, 65], dtype=torch.int32)))
+            self.assertEqual(call.args[1:], (64, 4))
 
     def test_refresh_preserves_captured_storage_and_passes_new_lengths(self):
         lens = torch.tensor([[7], [65]], dtype=torch.int32)
@@ -28,7 +42,11 @@ class MQAScheduleTests(unittest.TestCase):
             B.DeepseekSparseAttnBackend._refresh_paged_mqa_schedule_metadata(owner, metadata, lens)
         self.assertIs(metadata.paged_mqa_schedule_metadata, old)
         self.assertTrue(torch.equal(old, new))
-        self.assertIs(planner.call_args.args[0], lens)
+        arg0 = planner.call_args.args[0]
+        self.assertEqual(arg0.ndim, 1)
+        self.assertEqual(arg0.dtype, torch.int32)
+        self.assertTrue(arg0.is_contiguous())
+        self.assertTrue(torch.equal(arg0, lens.reshape(-1)))
         self.assertEqual(planner.call_args.args[1:], (64, 4))
 
     def test_non_hcu_preserves_native_resolver(self):
