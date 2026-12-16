@@ -70,6 +70,19 @@ class Fp8FallbackTests(unittest.TestCase):
             with self.assertRaises(TypeError) as caught:self.call()
         self.assertIs(caught.exception,error);self.assertFalse(C._HIPBLASLT_UNSUPPORTED_FP8_SHAPES)
 
+    def test_graph_capture_skips_the_blaslt_probe_and_keeps_the_shape_cache_clean(self):
+        # torch._scaled_mm never returns inside a graph capture
+        # (hipErrorStreamCaptureUnsupported), so the probe is for eager calls only.
+        with patch.object(C.torch.cuda,'is_available',return_value=True), \
+             patch.object(C.torch.cuda,'is_current_stream_capturing',return_value=True) as capturing, \
+             patch.object(C.torch,'_scaled_mm',side_effect=AssertionError('probe inside a capture')) as probe, \
+             patch.object(C,'triton_scaled_mm',side_effect=self.triton) as fallback:
+            first=self.call();second=self.call()
+        self.assertEqual(capturing.call_count,2);self.assertEqual(probe.call_count,0)
+        self.assertEqual(fallback.call_count,2);self.assertFalse(C._HIPBLASLT_UNSUPPORTED_FP8_SHAPES)
+        expected=self.triton(self.q,self.w,self.a,self.b,torch.bfloat16,self.bias)[:2].reshape(1,2,3)
+        torch.testing.assert_close(first,expected);torch.testing.assert_close(second,expected)
+
     def test_multidimensional_output_scales_in_flattened_rows_before_reshape(self):
         with patch.object(C.torch,'_scaled_mm',side_effect=self.raw):
             result=C.N._apply_fallback_scaled_mm(self.q,self.w,self.a,self.b,(4,4),(2,2,3),self.bias,torch.bfloat16)

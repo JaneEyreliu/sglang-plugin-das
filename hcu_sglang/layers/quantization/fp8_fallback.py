@@ -12,6 +12,12 @@ TORCH_DEVICE_IDENTITY = None
 _HIPBLASLT_UNSUPPORTED_FP8_SHAPES: set[tuple] = set()
 
 
+def _in_graph_capture():
+    # Asked on an HCU host only; without a visible device the answer is False
+    # and CUDA is not touched.
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
 def _apply_fallback_scaled_mm(
     qinput,
     weight,
@@ -30,6 +36,9 @@ def _apply_fallback_scaled_mm(
     # on BW1100 (for example MiniMax-M3 TP8 decode: M=17, K=6144, N=768).
     # Probe each runtime shape once, then keep it on the numerically equivalent
     # Triton rowwise/channelwise scaled GEMM instead of crashing every rank.
+    # The probe is for eager calls only: inside a graph capture the hipBLASLt
+    # call behind torch._scaled_mm fails with hipErrorStreamCaptureUnsupported
+    # and never returns, so a capture goes to the Triton GEMM directly.
     hip_shape_key = (
         qinput.device.type,
         qinput.device.index,
@@ -40,7 +49,7 @@ def _apply_fallback_scaled_mm(
         input_dtype,
     )
     use_triton_fallback = _is_hcu and (
-        hip_shape_key in _HIPBLASLT_UNSUPPORTED_FP8_SHAPES
+        hip_shape_key in _HIPBLASLT_UNSUPPORTED_FP8_SHAPES or _in_graph_capture()
     )
     if not use_triton_fallback:
         try:
