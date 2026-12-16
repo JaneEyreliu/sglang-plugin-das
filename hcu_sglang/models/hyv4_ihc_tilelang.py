@@ -19,8 +19,67 @@ def _warn(reason):
     logger.warning("HY4 iHC TileLang falls back to eager torch: %s", reason)
 
 
+_GFX936_CVT_PK_BF16_DECL = """
+static __device__ __attribute__((always_inline)) inline unsigned int __hcu_gfx936_cvt_pk_bf16_f32(float a, float b, bool /*sat*/) {
+    unsigned int ia = __builtin_bit_cast(unsigned int, a);
+    unsigned int ib = __builtin_bit_cast(unsigned int, b);
+    unsigned int ra = ((ia & 0x7fffffffu) > 0x7f800000u)
+        ? ((ia >> 16) | 0x0040u)
+        : ((ia + 0x7fffu + ((ia >> 16) & 1u)) >> 16);
+    unsigned int rb = ((ib & 0x7fffffffu) > 0x7f800000u)
+        ? ((ib >> 16) | 0x0040u)
+        : ((ib + 0x7fffu + ((ib >> 16) & 1u)) >> 16);
+    return (ra & 0xffffu) | ((rb & 0xffffu) << 16);
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _install_gfx936_tilelang_compat():
+    """Patch tilelang HCU compile callback for gfx936 (lacks __builtin_hcu_cvt_pk_bf16_f32)."""
+    try:
+        import tvm_ffi
+        from tilelang import env as tl_env
+        from tilelang.contrib import hcu as tl_hcu
+        from tilelang.rocm.target import target_get_mcpu
+    except Exception:
+        return
+
+    def _tilelang_callback_hcu_compile_compat(code, target, pass_config=None):
+        cfg = pass_config or {}
+        arch = target_get_mcpu(target)
+        if (
+            isinstance(arch, str)
+            and arch.startswith("gfx936")
+            and "__builtin_hcu_cvt_pk_bf16_f32(" in code
+        ):
+            code = _GFX936_CVT_PK_BF16_DECL + code.replace(
+                "__builtin_hcu_cvt_pk_bf16_f32(",
+                "__hcu_gfx936_cvt_pk_bf16_f32(",
+            )
+        return tl_hcu.compile_hcu(
+            code,
+            target_format="hsaco",
+            arch=arch,
+            options=[
+                "-std=c++17",
+                "-I" + tl_hcu.TILELANG_TEMPLATE_PATH,
+            ],
+            pass_config=cfg,
+            verbose=tl_env.get_default_verbose(),
+        )
+
+    tvm_ffi.register_global_func(
+        "tilelang_callback_hcu_compile",
+        _tilelang_callback_hcu_compile_compat,
+        override=True,
+    )
+    logger.info("Installed gfx936 TileLang cvt_pk_bf16_f32 compatibility shim")
+
+
 @lru_cache(maxsize=1)
 def _get_kernels():
+    _install_gfx936_tilelang_compat()
     try:
         module = importlib.import_module("boltops.ihc")
     except ImportError as exc:
