@@ -12,6 +12,7 @@ adds:
 """
 
 import logging
+import os
 from copy import copy
 from typing import Iterable, Optional, Tuple
 
@@ -590,33 +591,120 @@ class FlashIndexPool(nn.Module):
         buf, page_size = self._index_buffer()
         count = min(self.group_budget, num_groups)
         rows = positions.shape[0]
-        chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
+        use_fast_prefill = (
+            not decode
+            and rows >= 64
+            and os.environ.get("HCU_HY4_FLASH_FAST_PREFILL_INDEXER", "1") != "0"
+            and hasattr(indexpool_kernels, "indexpool_gather_k_bf16")
+            and hasattr(indexpool_kernels, "indexpool_topk_511")
+        )
+        ext_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None) if use_fast_prefill else None
+        seq_cpu = layout.seq_lens_cpu if use_fast_prefill else None
+        if (
+            use_fast_prefill
+            and ext_cpu is not None
+            and seq_cpu is not None
+            and len(ext_cpu) == len(seq_cpu)
+            and sum(ext_cpu) == rows
+        ):
+            # Per-request K gather once + lightop.mqa_logits (BF16) + ragged topk-511
+            import lightop
 
-        def score(begin, end):
-            logits = indexpool_kernels.indexpool_logits(
-                q_fp8[begin:end],
-                weights[begin:end],
-                pages,
-                row_to_batch[begin:end],
-                positions[begin:end],
-                buf,
-                page_size,
-                num_groups,
-            )
-            return _topk(logits, count)
-
-        if chunk >= rows:
-            values, picked = score(0, rows)
+            device = positions.device
+            picked = torch.empty((rows, count), dtype=torch.int64, device=device)
+            values = torch.empty((rows, count), dtype=torch.float32, device=device)
+            max_page_groups = pages.shape[1] * 64 // self.ratio
+            r_beg = 0
+            for b_idx, (n_b_raw, s_b_raw) in enumerate(zip(ext_cpu, seq_cpu.tolist())):
+                n_b = int(n_b_raw)
+                if n_b <= 0:
+                    continue
+                r_end = r_beg + n_b
+                g_b = min(max((int(s_b_raw) - 1) // self.ratio, 0), max_page_groups)
+                if g_b == 0:
+                    picked[r_beg:r_end].zero_()
+                    values[r_beg:r_end].fill_(float("-inf"))
+                elif g_b <= count:
+                    picked[r_beg:r_end, :g_b] = torch.arange(g_b, dtype=torch.int64, device=device)
+                    values[r_beg:r_end, :g_b].zero_()
+                    if g_b < count:
+                        picked[r_beg:r_end, g_b:].zero_()
+                        values[r_beg:r_end, g_b:].fill_(float("-inf"))
+                else:
+                    k_bf16 = indexpool_kernels.indexpool_gather_k_bf16(
+                        pages[b_idx], buf, page_size, g_b
+                    )
+                    chunk_b = max(1, self._LOGITS_BUDGET // (4 * g_b))
+                    buf_rows = min(n_b, chunk_b)
+                    d_out = torch.empty((buf_rows, g_b), dtype=torch.float32, device=device)
+                    zeros_off = torch.zeros((buf_rows,), dtype=torch.int32, device=device)
+                    use_fast_511 = (count == 511 and g_b >= 512)
+                    idx512_buf = (
+                        torch.empty((buf_rows, 512), dtype=torch.int32, device=device)
+                        if use_fast_511
+                        else None
+                    )
+                    for c_beg in range(r_beg, r_end, chunk_b):
+                        c_end = min(r_end, c_beg + chunk_b)
+                        m = c_end - c_beg
+                        q_c = q_fp8[c_beg:c_end].to(torch.bfloat16).contiguous()
+                        w_c = weights[c_beg:c_end].contiguous()
+                        pos_c = positions[c_beg:c_end]
+                        ke_c = (
+                            torch.where(pos_c >= 0, pos_c // self.ratio, 0)
+                            .clamp(0, g_b)
+                            .to(torch.int32)
+                            .contiguous()
+                        )
+                        logits_c = lightop.mqa_logits(
+                            q_c,
+                            k_bf16,
+                            w_c,
+                            zeros_off[:m],
+                            ke_c,
+                            clean_logit=True,
+                            D_out=d_out[:m],
+                        )
+                        if use_fast_511:
+                            indexpool_kernels.indexpool_topk_511(
+                                logits_c,
+                                ke_c,
+                                zeros_off[:m],
+                                idx512_buf[:m],
+                                values[c_beg:c_end],
+                                picked[c_beg:c_end],
+                            )
+                        else:
+                            values[c_beg:c_end], picked[c_beg:c_end] = _topk(logits_c, count)
+                r_beg = r_end
         else:
-            picked = torch.empty(
-                (rows, count), dtype=torch.int64, device=positions.device
-            )
-            values = torch.empty(
-                (rows, count), dtype=torch.float32, device=positions.device
-            )
-            for begin in range(0, rows, chunk):
-                end = min(rows, begin + chunk)
-                values[begin:end], picked[begin:end] = score(begin, end)
+            chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
+
+            def score(begin, end):
+                logits = indexpool_kernels.indexpool_logits(
+                    q_fp8[begin:end],
+                    weights[begin:end],
+                    pages,
+                    row_to_batch[begin:end],
+                    positions[begin:end],
+                    buf,
+                    page_size,
+                    num_groups,
+                )
+                return _topk(logits, count)
+
+            if chunk >= rows:
+                values, picked = score(0, rows)
+            else:
+                picked = torch.empty(
+                    (rows, count), dtype=torch.int64, device=positions.device
+                )
+                values = torch.empty(
+                    (rows, count), dtype=torch.float32, device=positions.device
+                )
+                for begin in range(0, rows, chunk):
+                    end = min(rows, begin + chunk)
+                    values[begin:end], picked[begin:end] = score(begin, end)
         offsets = _indexer_ragged_offsets(layout, forward_batch)
         indices = indexpool_kernels.indexpool_expand(
             picked,
