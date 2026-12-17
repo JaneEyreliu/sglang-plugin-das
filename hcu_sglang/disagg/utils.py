@@ -993,6 +993,18 @@ def setup_state_kv_args(
                         append_state_component(
                             kv_args, state_type, *pool.get_kv_scale_buf_infos()
                         )
+                # _HCU_SWAKVPOOL_DSA_STATE: register 12L DSA indexer cache state
+                if isinstance(token_to_kv_pool.full_kv_pool, DSATokenToKVPool):
+                    dsa_pool = token_to_kv_pool.full_kv_pool
+                    dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    append_state_component(
+                        kv_args,
+                        StateType.DSA,
+                        dsa_ptrs,
+                        dsa_lens,
+                        dsa_item_lens,
+                    )
+                    append_dsa_tail(dsa_pool)
             # unified_kv: the SWA ring lives in the unified buffers (no separate
             # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
             if getattr(token_to_kv_pool, "_unified_kv", False) and hasattr(

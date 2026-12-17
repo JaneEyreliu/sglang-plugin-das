@@ -63,7 +63,7 @@ def commit_kpool_write_buffer(pool, layer_id, locations):
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    for method in ("_build_hybrid_linear_kv_pool", "_build_dsa_kv_pool"):
+    for method in ("_build_hybrid_linear_kv_pool", "_build_dsa_kv_pool", "_build_hybrid_mla_swa_kv_pool"):
         HookRegistry.register(
             "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator."
             + method,

@@ -6,8 +6,14 @@ the top level so the engine-wide helpers that read ``hf_config`` directly (DSA
 detection, MLA geometry, quantization) see them.
 """
 
+import os
 from copy import deepcopy
 from typing import Any, Optional
+
+
+def hybrid_swa_enabled() -> bool:
+    # _HCU_HY4_FLASH_HYBRID_SWA: opt-in 30L SWA + 12L DSA SWAKVPool.
+    return os.environ.get("HCU_HY4_FLASH_HYBRID_SWA", "0") == "1"
 
 from transformers.configuration_utils import PretrainedConfig
 
@@ -65,6 +71,8 @@ _TOP_LEVEL_TEXT_KEYS = (
     "router_fp32",
     "swiglu_limit",
     "sliding_window",
+    "is_hybrid_swa",
+    "hybrid_layer_pattern",
     "hc_mult",
     "tie_word_embeddings",
     "learnable_sink",
@@ -280,6 +288,13 @@ class HYV4FlashTextConfig(PretrainedConfig):
         self.n_group = 1
         self.topk_group = 1
         self._validate()
+        if hybrid_swa_enabled() and any(
+            t == SLIDING_ATTENTION for t in self.layer_types
+        ):
+            self.is_hybrid_swa = True
+            self.hybrid_layer_pattern = [
+                1 if t == SLIDING_ATTENTION else 0 for t in self.layer_types
+            ]
 
     def _normalize_rope(self, rope: Optional[dict]) -> dict:
         rope = deepcopy(rope or {})

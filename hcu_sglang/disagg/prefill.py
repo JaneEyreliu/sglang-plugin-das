@@ -423,11 +423,33 @@ class PrefillBootstrapQueue:
                 self.max_total_num_tokens,
             )
         elif self.scheduler.tp_worker.is_hybrid_swa:
-            # Hybrid-SWA prefill otherwise consumes the full prompt in the SWA pool.
-            self.max_total_num_tokens = min(
-                self.max_total_num_tokens,
-                self.scheduler.tp_worker.model_runner.swa_max_total_num_tokens,
-            )
+            # _HCU_SWAKVPOOL_PREFILL_FULL_CAP: chunked prefill evicts SWA pages
+            # chunk-by-chunk (peak SWA need ~= chunked_prefill_size + window),
+            # so SWAKVPool admission should use full_max_total_num_tokens.
+            from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+            _chunk = getattr(self.scheduler, "chunked_prefill_size", None) or 0
+            _win = getattr(self.scheduler, "sliding_window_size", None) or 0
+            _swa_cap = self.scheduler.tp_worker.model_runner.swa_max_total_num_tokens
+            if (
+                isinstance(self.token_to_kv_pool, SWAKVPool)
+                and _chunk > 0
+                and _chunk + _win < _swa_cap
+            ):
+                self.max_total_num_tokens = (
+                    self.scheduler.tp_worker.model_runner.full_max_total_num_tokens
+                )
+                logger.info(
+                    "Hybrid-SWA chunked PD prefill admission uses full token pool capacity: %d (swa=%d, chunk=%d)",
+                    self.max_total_num_tokens,
+                    _swa_cap,
+                    _chunk,
+                )
+            else:
+                # Hybrid-SWA prefill otherwise consumes the full prompt in the SWA pool.
+                self.max_total_num_tokens = min(
+                    self.max_total_num_tokens,
+                    _swa_cap,
+                )
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)

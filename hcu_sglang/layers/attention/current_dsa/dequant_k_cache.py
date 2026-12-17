@@ -30,6 +30,16 @@ def dequantize_k_cache_paged(
         and "SGLANG_USE_LIGHTOP_PREFILL_DEQUANT" in os.environ
     ):
         enabled = envs.SGLANG_USE_LIGHTOP_PREFILL_DEQUANT.get()
+    # _HCU_AUTO_LIGHTOP_DEQUANT: LightOp is 4.2x faster at N<=4608 (Opt A SWA tail)
+    # and 1.32x faster at N=33K with 0.000000 max_diff; Triton stays faster for N>48K.
+    if (
+        not enabled
+        and not envs.SGLANG_DSA_LIGHTOP_PREFILL_DEQUANT_KV.is_set()
+        and "SGLANG_USE_LIGHTOP_PREFILL_DEQUANT" not in os.environ
+        and os.environ.get("HCU_HY4_FLASH_AUTO_LIGHTOP_DEQUANT", "1") != "0"
+        and page_table_1_flattened.shape[0] <= 48000
+    ):
+        enabled = True
     if enabled and group_size == 128 and quant_k_cache.shape[-1] == 656:
         return _lightop_prefill_dequantize_k_cache_paged(
             quant_k_cache, page_table_1_flattened

@@ -257,6 +257,156 @@ class DeepseekSparseAttnBackend(
         self._physical_kv_compact_plan = None
         self._physical_kv_compact_scope_metadata = None
         self._physical_kv_compact_eligible = False
+        # _HCU_CURRENT_DSA_SWAKVPOOL: reset per-step SWA loc translation caches
+        self._swa_write_loc_cache = (None, None)
+        self._swa_flat_pt_cache = (None, None)
+        self._swa_tail_plan_cache = None
+
+    def _is_swa_layer(self, layer_id: int) -> bool:
+        if not getattr(self, "_is_swa_kv_pool", False):
+            return False
+        mapping = getattr(self.token_to_kv_pool, "layers_mapping", None)
+        if mapping is None:
+            return False
+        entry = mapping.get(layer_id)
+        return bool(entry is not None and entry[1])
+
+    def _make_kv_write_loc(self, layer, cache_loc: torch.Tensor):
+        if not getattr(self, "_is_swa_kv_pool", False):
+            return cache_loc
+        from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+
+        if not self._is_swa_layer(layer.layer_id):
+            return KVWriteLoc(cache_loc, None)
+        src, cached = getattr(self, "_swa_write_loc_cache", (None, None))
+        if src is cache_loc and cached is not None:
+            swa_loc = cached
+        else:
+            swa_loc = (
+                self.token_to_kv_pool.translate_loc_from_full_to_swa(cache_loc)
+                .clamp_min(0)
+                .to(cache_loc.dtype)
+            )
+            self._swa_write_loc_cache = (cache_loc, swa_loc)
+        return KVWriteLoc(cache_loc, swa_loc)
+
+    def _translate_flat_page_table_for_layer(
+        self, layer, page_table_1_flattened: torch.Tensor
+    ) -> torch.Tensor:
+        if not self._is_swa_layer(layer.layer_id):
+            return page_table_1_flattened
+        src, cached = getattr(self, "_swa_flat_pt_cache", (None, None))
+        if src is page_table_1_flattened and cached is not None:
+            return cached
+        swa_flat = (
+            self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                page_table_1_flattened
+            )
+            .clamp_min(0)
+            .to(page_table_1_flattened.dtype)
+        )
+        self._swa_flat_pt_cache = (page_table_1_flattened, swa_flat)
+        return swa_flat
+
+    def _maybe_swa_tail_dequant(
+        self,
+        layer,
+        kv_cache: torch.Tensor,
+        k: Optional[torch.Tensor],
+        k_rope: Optional[torch.Tensor],
+        swa_flat_pt: torch.Tensor,
+        page_table_1: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ):
+        # _HCU_SWA_TAIL_DEQUANT: For 30 SWA layers during prefix-hit / chunked prefill,
+        # queries only attend within sliding_window (512) of their position, so tokens
+        # in [0, prefix_len - window) are never read. Dequantize only the <=window prefix
+        # tail (reusing current-chunk BF16 k/k_rope when B==1), saving ~35-85 ms/step.
+        if (
+            not self._is_swa_layer(layer.layer_id)
+            or self.hisparse_coordinator is not None
+            or page_table_1 is None
+            or os.environ.get("HCU_HY4_FLASH_SWA_TAIL_DEQUANT", "1") == "0"
+        ):
+            return None
+        prefix_lens_raw = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+        extend_lens_raw = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if not prefix_lens_raw or not extend_lens_raw or len(prefix_lens_raw) != len(extend_lens_raw):
+            return None
+        prefix_lens = [int(x) for x in prefix_lens_raw]
+        extend_lens = [int(x) for x in extend_lens_raw]
+        seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+        total_seq = sum(seq_lens)
+        if total_seq != int(swa_flat_pt.shape[0]):
+            return None
+
+        mc = getattr(self, "model_config", None) or getattr(getattr(self, "model_runner", None), "model_config", None)
+        hf_cfg = getattr(mc, "hf_config", None)
+        text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
+        window = int(getattr(self, "_swa_window_size", None) or getattr(text_cfg, "sliding_window", None) or 512)
+        keep_starts = [max(0, p - window) for p in prefix_lens]
+        if sum(keep_starts) == 0:
+            return None
+
+        # Cache per-step plan (remapped indices + compact/tail page tables) across all 30 SWA layers.
+        cache_key = (id(self.forward_metadata), id(swa_flat_pt), id(page_table_1))
+        cached = getattr(self, "_swa_tail_plan_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            plan = cached[1]
+        else:
+            B = len(prefix_lens)
+            if B == 1:
+                ks0 = keep_starts[0]
+                p0, e0 = prefix_lens[0], extend_lens[0]
+                tail_pt = swa_flat_pt[ks0:p0].contiguous()
+                compact_pt = swa_flat_pt[ks0 : p0 + e0].contiguous()
+                remapped = torch.where(
+                    page_table_1 >= 0,
+                    page_table_1 - ks0,
+                    page_table_1,
+                )
+                plan = ("b1", tail_pt, compact_pt, remapped, e0)
+            else:
+                orig_offs = []
+                deltas = []
+                slices = []
+                o_cur = 0
+                n_cur = 0
+                for b in range(B):
+                    ks = keep_starts[b]
+                    sl = seq_lens[b]
+                    orig_offs.append(o_cur)
+                    deltas.append((o_cur + ks) - n_cur)
+                    slices.append(swa_flat_pt[o_cur + ks : o_cur + sl])
+                    o_cur += sl
+                    n_cur += sl - ks
+                compact_pt = torch.cat(slices, dim=0).contiguous()
+                # Map each query row in page_table_1 to its batch index via metadata.topk_indices_offset
+                row_offs = getattr(self.forward_metadata, "topk_indices_offset", None)
+                if row_offs is None or row_offs.ndim != 1:
+                    return None
+                n_rows = int(page_table_1.shape[0])
+                dev = page_table_1.device
+                orig_offs_t = torch.tensor(orig_offs, dtype=row_offs.dtype, device=dev)
+                deltas_t = torch.tensor(deltas, dtype=page_table_1.dtype, device=dev)
+                valid_n = min(n_rows, int(row_offs.shape[0]))
+                b_idx = torch.searchsorted(orig_offs_t, row_offs[:valid_n], right=True) - 1
+                b_idx = b_idx.clamp(0, B - 1)
+                row_delta = torch.zeros((n_rows,), dtype=page_table_1.dtype, device=dev)
+                row_delta[:valid_n] = deltas_t[b_idx]
+                remapped = torch.where(
+                    page_table_1 >= 0,
+                    page_table_1 - row_delta[:, None],
+                    page_table_1,
+                )
+                plan = ("bm", None, compact_pt, remapped, 0)
+            self._swa_tail_plan_cache = (cache_key, plan)
+
+        mode, tail_pt, compact_pt, remapped, e0 = plan
+        # Always use single-kernel LightOp/Triton dequantize_k_cache_paged on compact_pt
+        # (30 us at N=4608, 98 us at N=33280 via Opt E LightOp — 5x faster than strided BF16 copy).
+        kv_out = dequantize_k_cache_paged(kv_cache, compact_pt)
+        return kv_out, remapped
 
     def _ordinary_glm53_cp_prefill(self, forward_batch):
         if not self._physical_kv_compact_model:
@@ -417,6 +567,8 @@ class DeepseekSparseAttnBackend(
             1 if get_exec().deterministic.enable_deterministic_inference else 0
         )
         hf_config = model_runner.model_config.hf_config
+        _swa_text_cfg = getattr(hf_config, "text_config", hf_config)
+        self._swa_window_size = int(getattr(_swa_text_cfg, "sliding_window", None) or 512)
         self.use_dsa = is_deepseek_dsa(hf_config)
         assert self.use_dsa, "DSA backend only supports DeepSeek DSA"
         self.dsa_kv_cache_store_fp8 = (
@@ -461,6 +613,10 @@ class DeepseekSparseAttnBackend(
         assert model_runner.req_to_token_pool is not None
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        self._is_swa_kv_pool = isinstance(self.token_to_kv_pool, SWAKVPool)
+        self._swa_write_loc_cache = (None, None)
+        self._swa_flat_pt_cache = (None, None)
         self.hisparse_coordinator = model_runner.hisparse_coordinator
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
 
@@ -2349,7 +2505,7 @@ class DeepseekSparseAttnBackend(
                 )
                 self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
                     layer,
-                    cache_loc,
+                    self._make_kv_write_loc(layer, cache_loc),
                     k,
                     k_rope,
                 )
@@ -2529,6 +2685,9 @@ class DeepseekSparseAttnBackend(
                             self.forward_metadata.page_table_1_flattened
                         )
                         assert page_table_1_flattened is not None
+                        page_table_1_flattened = self._translate_flat_page_table_for_layer(
+                            layer, page_table_1_flattened
+                        )
                         page_table_1_flattened = self._translate_main_kv_loc_to_compact(
                             page_table_1_flattened
                         )
@@ -2581,6 +2740,9 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
+                    page_table_1_flattened = self._translate_flat_page_table_for_layer(
+                        layer, page_table_1_flattened
+                    )
                     if self.hisparse_coordinator is not None:
                         page_table_1_flattened = (
                             self.token_to_kv_pool.translate_loc_to_hisparse_device(
@@ -2590,19 +2752,30 @@ class DeepseekSparseAttnBackend(
                     page_table_1_flattened = self._translate_main_kv_loc_to_compact(
                         page_table_1_flattened
                     )
-                    compact = (
-                        self._maybe_compact_physical_kv(
-                            kv_cache, page_table_1_flattened, page_table_1,
-                            q_nope, layer, forward_batch, attn_sink,
+                    swa_tail = (
+                        self._maybe_swa_tail_dequant(
+                            layer, kv_cache, k, k_rope,
+                            page_table_1_flattened, page_table_1, forward_batch,
                         )
                         if dsa_impl == "flashmla_sparse"
                         else None
                     )
-                    if compact is None:
-                        kv_cache = dequantize_k_cache_paged(kv_cache, page_table_1_flattened)
+                    if swa_tail is not None:
+                        kv_cache, page_table_1 = swa_tail
                     else:
-                        kv_cache, page_table_1 = compact
-                        preserve_indices_order = True
+                        compact = (
+                            self._maybe_compact_physical_kv(
+                                kv_cache, page_table_1_flattened, page_table_1,
+                                q_nope, layer, forward_batch, attn_sink,
+                            )
+                            if dsa_impl == "flashmla_sparse"
+                            else None
+                        )
+                        if compact is None:
+                            kv_cache = dequantize_k_cache_paged(kv_cache, page_table_1_flattened)
+                        else:
+                            kv_cache, page_table_1 = compact
+                            preserve_indices_order = True
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
@@ -2777,7 +2950,7 @@ class DeepseekSparseAttnBackend(
                 )
                 self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
                     layer,
-                    cache_loc,
+                    self._make_kv_write_loc(layer, cache_loc),
                     k,
                     k_rope,
                 )
@@ -3087,6 +3260,9 @@ class DeepseekSparseAttnBackend(
             # helpers keep them aligned); fall back to full-width compute if
             # they ever diverge.
             topk_length = None
+        # Clamp topk_length when narrow SWA indices (e.g. width=512 < 2048) are passed.
+        if topk_length is not None and indices_input.shape[-1] < self.dsa_index_topk:
+            topk_length = topk_length.clamp_max(indices_input.shape[-1])
 
         if preserve_indices_order and not (
             _is_hcu
@@ -3621,9 +3797,19 @@ class DeepseekSparseAttnBackend(
 
         indices = page_table_1.unsqueeze(1)
         expected_topk = getattr(self, "dfly_flashmla_kv_topk", None) or self.dsa_index_topk
-        assert (
-            indices.shape[-1] == expected_topk
-        )  # requirement of FlashMLA decode kernel
+        # _HCU_SWA_DECODE_NARROW_TOPK: Allow SWA layers to pass narrow width (e.g. 512)
+        # into FlashMLA sparse decode with a dedicated cached FlashMLASchedMeta.
+        actual_topk = int(indices.shape[-1])
+        is_narrow_swa = (
+            actual_topk != expected_topk
+            and 0 < actual_topk < expected_topk
+            and _is_hcu
+            and os.environ.get("HCU_HY4_FLASH_SWA_DECODE_NARROW_WIDTH", "1") != "0"
+        )
+        if not is_narrow_swa:
+            assert (
+                actual_topk == expected_topk
+            )  # requirement of FlashMLA decode kernel
 
         # MLP-sync can append synthetic speculative rows. HCU FlashMLA must
         # only see the real prefix; downstream MLP-sync still needs the padded
@@ -3631,12 +3817,30 @@ class DeepseekSparseAttnBackend(
         num_total = q_input.shape[0]
         num_valid = get_flashmla_kv_valid_rows(forward_batch, num_total)
         needs_repad = _is_hcu and num_valid is not None
-        flashmla_metadata = metadata.flashmla_metadata
+        if is_narrow_swa:
+            cache_seqlens = cache_seqlens.clamp_max(actual_topk)
+            swa_cache = getattr(self, "_swa_flashmla_metadata_cache", None)
+            if swa_cache is None:
+                swa_cache = {}
+                self._swa_flashmla_metadata_cache = swa_cache
+            eff_rows = num_valid if needs_repad else num_total
+            swa_key = (eff_rows, target_q_heads, actual_topk)
+            flashmla_metadata = swa_cache.get(swa_key)
+            if flashmla_metadata is None:
+                flashmla_metadata = self._compute_flashmla_metadata(
+                    cache_seqlens=cache_seqlens[:eff_rows] if needs_repad else cache_seqlens,
+                    seq_len_q=1,
+                    num_heads_q=target_q_heads,
+                    topk=actual_topk,
+                )
+                swa_cache[swa_key] = flashmla_metadata
+        else:
+            flashmla_metadata = metadata.flashmla_metadata
         if needs_repad:
             q_input = q_input[:num_valid]
             indices = indices[:num_valid]
             cache_seqlens = cache_seqlens[:num_valid]
-            if num_valid > 0:
+            if num_valid > 0 and not is_narrow_swa:
                 flashmla_metadata = self._compute_flashmla_metadata(
                     cache_seqlens=cache_seqlens,
                     seq_len_q=1,
@@ -4205,7 +4409,9 @@ class DeepseekSparseAttnBackend(
                 if not layer.is_cross_attention
                 else forward_batch.encoder_out_cache_loc
             )
-            self.token_to_kv_pool.set_mla_kv_buffer(layer, cache_loc, k, k_rope)
+            self.token_to_kv_pool.set_mla_kv_buffer(
+                layer, self._make_kv_write_loc(layer, cache_loc), k, k_rope
+            )
 
         k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
         kv_cache = k_cache.view(

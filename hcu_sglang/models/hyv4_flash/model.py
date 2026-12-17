@@ -276,8 +276,59 @@ class FlashWindowIndexer(nn.Module):
         self.window = window
         self.index_topk = index_topk
 
+    def _select_width(self, forward_batch) -> int:
+        # _HCU_SWA_DECODE_NARROW_AND_CACHE: Both Prefill and Decode/Verify FlashMLA
+        # accept narrow width=window (512), saving 75% padded -1 scans across all 30 SWA layers.
+        mode = forward_batch.forward_mode
+        is_prefill_only = (
+            mode.is_extend()
+            and not mode.is_target_verify()
+            and not getattr(mode, "is_draft_extend", lambda: False)()
+            and not getattr(mode, "is_draft_extend_v2", lambda: False)()
+        )
+        if is_prefill_only:
+            if os.environ.get("HCU_HY4_FLASH_SWA_NARROW_WIDTH", "1") != "0":
+                return self.window
+            return self.index_topk
+        if (
+            self.window < self.index_topk
+            and os.environ.get("HCU_HY4_FLASH_SWA_DECODE_NARROW_WIDTH", "1") != "0"
+        ):
+            return self.window
+        return self.index_topk
+
     def forward(self, x, q_lora, positions, forward_batch, layer_id, return_indices=True):
+        width = self._select_width(forward_batch)
         if cp_runtime.active(forward_batch):
+            if cp_runtime.cp_local_enabled(forward_batch):
+                local_padded = q_lora.shape[0]
+                if forward_batch.forward_mode.is_idle() or local_padded == 0:
+                    return q_lora.new_full((local_padded, width), -1, dtype=torch.int32)
+                cache = getattr(forward_batch, "hy4f_layouts", None)
+                cache_key = ("swa_cp_local", self.window, width, local_padded)
+                if cache is not None and cache_key in cache:
+                    return cache[cache_key]
+                metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+                ctx = cp_runtime.local_indexer_context(forward_batch, metadata, local_padded)
+                out_local = indexpool_kernels.window_indices(
+                    ctx.positions_local,
+                    ctx.pages_64,
+                    ctx.row_to_batch_local,
+                    ctx.offsets_local,
+                    self.window,
+                    width,
+                    full_to_swa_mapping=getattr(
+                        get_token_to_kv_pool(), "full_to_swa_index_mapping", None
+                    ),
+                )
+                if ctx.local_padded > ctx.local_logical:
+                    pad_rows = ctx.local_padded - ctx.local_logical
+                    out_local = torch.cat(
+                        [out_local, out_local.new_full((pad_rows, width), -1)], dim=0
+                    )
+                if cache is not None:
+                    cache[cache_key] = out_local
+                return out_local
             return cp_runtime.run_indexer(self._forward_full, x, q_lora, positions, forward_batch, layer_id, return_indices)
         return self._forward_full(x, q_lora, positions, forward_batch, layer_id, return_indices)
 
@@ -285,18 +336,34 @@ class FlashWindowIndexer(nn.Module):
         self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
     ):
         num_rows = q_lora.shape[0]
+        width = self._select_width(forward_batch)
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
-            return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
+            return q_lora.new_full((num_rows, width), -1, dtype=torch.int32)
+        # hy4f_layouts is reset to {} at the start of every forward pass (including
+        # HIP Graph capture), so caching across the 30 SWA layers within one pass is
+        # graph-safe and avoids 29 redundant _window_kernel launches per Decode/Verify step.
+        use_cache = os.environ.get("HCU_HY4_FLASH_SWA_DECODE_WINDOW_CACHE", "1") != "0"
+        cache = getattr(forward_batch, "hy4f_layouts", None) if use_cache else None
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        cache_key = ("swa_full", id(metadata.attn_metadata), num_rows, self.window, width)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
         layout = _row_layout(forward_batch, metadata, num_rows)
-        return indexpool_kernels.window_indices(
+        # _HCU_SWA_FULL_WINDOW_MAP
+        res = indexpool_kernels.window_indices(
             layout.positions.contiguous(),
             layout.metadata.get_page_table_64(),
             layout.row_to_batch.contiguous(),
             _indexer_ragged_offsets(layout, forward_batch),
             self.window,
-            self.index_topk,
+            width,
+            full_to_swa_mapping=getattr(
+                get_token_to_kv_pool(), "full_to_swa_index_mapping", None
+            ),
         )
+        if cache is not None:
+            cache[cache_key] = res
+        return res
 
 
 class FlashIndexPool(nn.Module):
@@ -680,6 +747,21 @@ class FlashIndexPool(nn.Module):
         else:
             chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
 
+            _verify_gw = (
+                rows // forward_batch.batch_size
+                if forward_batch.forward_mode.is_target_verify()
+                and forward_batch.batch_size > 0
+                and rows % forward_batch.batch_size == 0
+                else 1
+            )
+
+            use_fast_topk511 = (
+                count == 511
+                and num_groups >= 512
+                and os.environ.get("HCU_HY4_FLASH_FAST_DECODE_TOPK", "1") != "0"
+                and hasattr(indexpool_kernels, "indexpool_topk_511")
+            )
+
             def score(begin, end):
                 logits = indexpool_kernels.indexpool_logits(
                     q_fp8[begin:end],
@@ -690,7 +772,24 @@ class FlashIndexPool(nn.Module):
                     buf,
                     page_size,
                     num_groups,
+                    verify_group_width=_verify_gw if (end - begin) == rows else 1,
                 )
+                if use_fast_topk511:
+                    pos_c = positions[begin:end]
+                    ke_c = (
+                        torch.where(pos_c >= 0, pos_c // self.ratio, 0)
+                        .clamp(0, num_groups)
+                        .to(torch.int32)
+                        .contiguous()
+                    )
+                    m = end - begin
+                    zeros_c = torch.zeros((m,), dtype=torch.int32, device=logits.device)
+                    idx512_c = torch.empty((m, 512), dtype=torch.int32, device=logits.device)
+                    val_c = torch.empty((m, count), dtype=torch.float32, device=logits.device)
+                    idx_c = torch.empty((m, count), dtype=torch.int64, device=logits.device)
+                    return indexpool_kernels.indexpool_topk_511(
+                        logits, ke_c, zeros_c, idx512_c, val_c, idx_c
+                    )
                 return _topk(logits, count)
 
             if chunk >= rows:
@@ -749,8 +848,172 @@ class FlashIndexPool(nn.Module):
 
     def forward(self, x, q_lora, positions, forward_batch, layer_id, return_indices=True):
         if cp_runtime.active(forward_batch):
+            if (
+                cp_runtime.cp_local_enabled(forward_batch)
+                and self.dfly_topk_capture is None
+                and self.rope_store is None
+            ):
+                return self._forward_cp_local(x, q_lora, positions, forward_batch, layer_id)
             return cp_runtime.run_indexer(self._forward_full, x, q_lora, positions, forward_batch, layer_id, return_indices)
         return self._forward_full(x, q_lora, positions, forward_batch, layer_id, return_indices)
+
+    def _forward_cp_local(self, x, q_lora, positions, forward_batch, layer_id):
+        """CP-local FlashIndexPool:
+        1. Local GEMM on x[L_pad, 3072] -> raw_key[L_pad, 128] & head_weights[L_pad, 16] (8x less FLOPs).
+        2. AllGather ONLY raw_key[L_pad, 128] -> [T, 128] (24x smaller than gather(x), zero gather(q_lora)!).
+        3. Global Key Cache update (100% identical across all CP ranks).
+        4. Local query_proj + RoPE + mqa_logits + topk_511 + expand on L_logical rows ONLY (8x less compute!).
+        """
+        local_padded = q_lora.shape[0]
+        if forward_batch.forward_mode.is_idle() or local_padded == 0:
+            return q_lora.new_full((local_padded, self.index_topk), -1, dtype=torch.int32)
+        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        ctx = cp_runtime.local_indexer_context(forward_batch, metadata, local_padded)
+
+        # 1. Local key & head_weight projection (1 GEMM on L_padded rows)
+        raw_key_local, head_weights_local = self._project_key_and_head_weights(x)
+
+        # 2. AllGather ONLY 128-dim raw keys (24x smaller than hidden=3072) -> global cache update
+        raw_key_full = cp_runtime.gather(raw_key_local, forward_batch)
+        prev_flag = getattr(forward_batch, "hy4f_cp_full_indexer", False)
+        forward_batch.hy4f_cp_full_indexer = True
+        try:
+            full_layout = _row_layout(forward_batch, metadata, raw_key_full.shape[0])
+            keys_full = self.token_key_norm(raw_key_full)
+            self._update_cache(keys_full, forward_batch, full_layout)
+        finally:
+            forward_batch.hy4f_cp_full_indexer = prev_flag
+
+        # 3. Local query projection, RoPE, scoring, topk, and expand ONLY on local_logical rows
+        local_logical = ctx.local_logical
+        if local_logical == 0:
+            return q_lora.new_full((local_padded, self.index_topk), -1, dtype=torch.int32)
+
+        q_fp8_local, weights_local = indexpool_kernels.indexpool_query(
+            self.query_projection(q_lora[:local_logical])[0],
+            ctx.positions_local,
+            head_weights_local[:local_logical].contiguous(),
+            self.inv_freq,
+            self.num_heads,
+            mrope_section=self.mrope_section,
+        )
+
+        seq_cpu = ctx.seq_lens_cpu
+        if seq_cpu is not None and len(seq_cpu):
+            num_groups = max((int(seq_cpu.max()) - 1) // self.ratio, 1)
+        else:
+            num_groups = max(int(ctx.positions_local.max().item()) // self.ratio, 1)
+        num_groups = triton.cdiv(num_groups, 128) * 128
+        pages = ctx.pages_64
+        buf, page_size = self._index_buffer()
+        count = min(self.group_budget, num_groups)
+        device = ctx.positions_local.device
+
+        use_fast = (
+            os.environ.get("HCU_HY4_FLASH_FAST_PREFILL_INDEXER", "1") != "0"
+            and seq_cpu is not None
+            and len(ctx.ext_local_cpu) == len(seq_cpu)
+            and sum(ctx.ext_local_cpu) == local_logical
+            and hasattr(indexpool_kernels, "indexpool_gather_k_bf16")
+            and hasattr(indexpool_kernels, "indexpool_topk_511")
+        )
+        if use_fast:
+            import lightop
+
+            picked = torch.empty((local_logical, count), dtype=torch.int64, device=device)
+            values = torch.empty((local_logical, count), dtype=torch.float32, device=device)
+            max_page_groups = pages.shape[1] * 64 // self.ratio
+            r_beg = 0
+            for b_idx, (n_b_raw, s_b_raw) in enumerate(zip(ctx.ext_local_cpu, seq_cpu.tolist())):
+                n_b = int(n_b_raw)
+                if n_b <= 0:
+                    continue
+                r_end = r_beg + n_b
+                g_b = min(max((int(s_b_raw) - 1) // self.ratio, 0), max_page_groups)
+                if g_b == 0:
+                    picked[r_beg:r_end].zero_()
+                    values[r_beg:r_end].fill_(float("-inf"))
+                elif g_b <= count:
+                    picked[r_beg:r_end, :g_b] = torch.arange(g_b, dtype=torch.int64, device=device)
+                    values[r_beg:r_end, :g_b].zero_()
+                    if g_b < count:
+                        picked[r_beg:r_end, g_b:].zero_()
+                        values[r_beg:r_end, g_b:].fill_(float("-inf"))
+                else:
+                    k_bf16 = indexpool_kernels.indexpool_gather_k_bf16(
+                        pages[b_idx], buf, page_size, g_b
+                    )
+                    chunk_b = max(1, self._LOGITS_BUDGET // (4 * g_b))
+                    buf_rows = min(n_b, chunk_b)
+                    d_out = torch.empty((buf_rows, g_b), dtype=torch.float32, device=device)
+                    zeros_off = torch.zeros((buf_rows,), dtype=torch.int32, device=device)
+                    use_fast_511 = (count == 511 and g_b >= 512)
+                    idx512_buf = (
+                        torch.empty((buf_rows, 512), dtype=torch.int32, device=device)
+                        if use_fast_511
+                        else None
+                    )
+                    for c_beg in range(r_beg, r_end, chunk_b):
+                        c_end = min(r_end, c_beg + chunk_b)
+                        m = c_end - c_beg
+                        q_c = q_fp8_local[c_beg:c_end].to(torch.bfloat16).contiguous()
+                        w_c = weights_local[c_beg:c_end].contiguous()
+                        pos_c = ctx.positions_local[c_beg:c_end]
+                        ke_c = (
+                            torch.where(pos_c >= 0, pos_c // self.ratio, 0)
+                            .clamp(0, g_b)
+                            .to(torch.int32)
+                            .contiguous()
+                        )
+                        logits_c = lightop.mqa_logits(
+                            q_c,
+                            k_bf16,
+                            w_c,
+                            zeros_off[:m],
+                            ke_c,
+                            clean_logit=True,
+                            D_out=d_out[:m],
+                        )
+                        if use_fast_511:
+                            indexpool_kernels.indexpool_topk_511(
+                                logits_c,
+                                ke_c,
+                                zeros_off[:m],
+                                idx512_buf[:m],
+                                values[c_beg:c_end],
+                                picked[c_beg:c_end],
+                            )
+                        else:
+                            values[c_beg:c_end], picked[c_beg:c_end] = _topk(logits_c, count)
+                r_beg = r_end
+        else:
+            logits = indexpool_kernels.indexpool_logits(
+                q_fp8_local,
+                weights_local,
+                pages,
+                ctx.row_to_batch_local,
+                ctx.positions_local,
+                buf,
+                page_size,
+                num_groups,
+            )
+            values, picked = _topk(logits, count)
+
+        indices = indexpool_kernels.indexpool_expand(
+            picked,
+            values,
+            ctx.positions_local,
+            pages,
+            ctx.row_to_batch_local,
+            ctx.offsets_local,
+            self.index_topk,
+        )
+        if local_padded > local_logical:
+            pad_rows = local_padded - local_logical
+            indices = torch.cat(
+                [indices, indices.new_full((pad_rows, self.index_topk), -1)], dim=0
+            )
+        return indices
 
     def _forward_full(
         self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
@@ -1074,9 +1337,12 @@ class FlashEngram(nn.Module):
             projection.weight.weight_loader = self._load_projection
             projection.bias.weight_loader = self._load_bias
         self._fused_kv = None
+        self._fused_kv_full = None
+        self._engram_slot = -1
         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERROR
 
     def refresh_derived_weights(self):
+        self._fused_kv_full = None
         if self._fused_kv is not None:
             weight, bias = self._fused_kv
             torch.cat(
@@ -1116,26 +1382,33 @@ class FlashEngram(nn.Module):
 
     def forward(self, hidden, hashes, forward_batch=None):
         if dp_runtime.active():
-            full_hashes = dp_runtime.gather(hashes, forward_batch)
+            fast_dp = self._try_forward_dp_alltoall(hidden, hashes, forward_batch)
+            if fast_dp is not None:
+                return fast_dp
+            layouts = getattr(forward_batch, "hy4f_layouts", None)
+            all_dp_h = layouts.get("engram_dp_full_hashes") if layouts is not None else None
+            if all_dp_h is not None and self._engram_slot >= 0:
+                full_hashes = all_dp_h[:, self._engram_slot].contiguous()
+            else:
+                full_hashes = dp_runtime.gather(hashes, forward_batch)
             full_kv = self._project(full_hashes, hidden.dtype, hidden.is_cuda)
             kv = dp_runtime.shard(full_kv, hidden.shape[0], forward_batch)
             return self._combine(kv, hidden, hashes)
         if cp_runtime.active(forward_batch):
+            # _HCU_HY4_FLASH_CP_ENGRAM_ALLTOALL: Replace gather(hidden) + 1GB all_reduce
+            # with 12MB all_to_all of looked-up embeddings + local linear + local combine.
+            fast_out = self._try_forward_cp_alltoall(hidden, forward_batch)
+            if fast_out is not None:
+                return fast_out
             hidden = cp_runtime.gather(hidden, forward_batch)
             hashes = cp_runtime.gather(hashes, forward_batch)
             return cp_runtime.shard(self._forward_full(hidden, hashes), forward_batch)
         return self._forward_full(hidden, hashes)
 
-    def _forward_full(self, hidden: torch.Tensor, hashes: torch.Tensor) -> torch.Tensor:
-        """hidden [T, hc_mult, dim]; hashes [T, n_hash_cols] of this layer."""
-        if hidden.shape[0] == 0:
-            return hidden
-        return self._combine(self._project(hashes, hidden.dtype, hidden.is_cuda), hidden, hashes)
-
-    def _project(self, hashes, dtype, use_native):
+    def _lookup(self, hashes, dtype, use_native):
         table = self.multi_head_embedding
         if table.weight.numel() and use_native:
-            x = hy4_flash_engram_lookup(
+            return hy4_flash_engram_lookup(
                 hashes,
                 table.head_start,
                 self.local_heads,
@@ -1144,16 +1417,157 @@ class FlashEngram(nn.Module):
                 table.weight_scale_inv,
                 self.lookup_gamma,
             )
-        else:
-            x = self._lookup_eager(hashes, dtype)
-        # The 4 key projections and the value projection share their input: one
-        # GEMM and one all-reduce for all of them.
+        return self._lookup_eager(hashes, dtype)
+
+    def _get_fused_kv(self):
         if self._fused_kv is None:
             self._fused_kv = (
                 torch.cat([p.weight for p in self.key_projs] + [self.value_proj.weight]),
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
-        return _maybe_all_reduce(F.linear(x, *self._fused_kv))
+        return self._fused_kv
+
+    def _get_fused_kv_full(self, tp_group):
+        if self._fused_kv_full is None:
+            w_local, b_local = self._get_fused_kv()
+            w_t_local = w_local.t().contiguous()
+            w_t_full = w_t_local.new_empty(
+                (tp_group.world_size * w_t_local.shape[0], w_t_local.shape[1])
+            )
+            torch.distributed.all_gather_into_tensor(
+                w_t_full, w_t_local, group=tp_group.device_group
+            )
+            w_full = w_t_full.t().contiguous()
+            b_full = b_local.clone()
+            torch.distributed.all_reduce(b_full, group=tp_group.device_group)
+            self._fused_kv_full = (w_full, b_full)
+        return self._fused_kv_full
+
+    def _try_forward_dp_alltoall(
+        self, hidden: torch.Tensor, hashes: torch.Tensor, forward_batch
+    ) -> Optional[torch.Tensor]:
+        if os.environ.get("HCU_HY4_FLASH_DP_ENGRAM_ALLTOALL", "1") == "0":
+            return None
+        if self._engram_slot < 0 or not hidden.is_cuda or self._fused_kv_full is None:
+            return None
+        tp_group = get_parallel().tp_group
+        if tp_group is None or tp_group.world_size <= 1:
+            return None
+        world_size = int(tp_group.world_size)
+        local_width = self.local_heads * self.head_dim
+        if local_width * world_size != self.total_width:
+            return None
+        layouts = getattr(forward_batch, "hy4f_layouts", None)
+        entry = layouts.get("engram_dp_full_hashes_padded") if layouts is not None else None
+        if entry is None:
+            return None
+        full_hashes_padded, width = entry
+        if width <= 0:
+            return hidden
+        layer_hashes = full_hashes_padded[:, self._engram_slot].contiguous()
+        x_send = self._lookup(layer_hashes, hidden.dtype, True).contiguous()
+        x_recv = torch.empty_like(x_send)
+        torch.distributed.all_to_all_single(x_recv, x_send, group=tp_group.device_group)
+        local_rows = int(hidden.shape[0])
+        if local_rows == 0:
+            return hidden
+        x_local_full = (
+            x_recv.view(world_size, width, local_width)
+            .transpose(0, 1)
+            .reshape(width, self.total_width)[:local_rows]
+            .contiguous()
+        )
+        w_full, b_full = self._get_fused_kv_full(tp_group)
+        kv_local = F.linear(x_local_full, w_full, b_full)
+        return self._combine(kv_local, hidden, hashes)
+
+    def _try_forward_cp_alltoall(self, hidden: torch.Tensor, forward_batch) -> Optional[torch.Tensor]:
+        if os.environ.get("HCU_HY4_FLASH_CP_ENGRAM_ALLTOALL", "1") == "0":
+            return None
+        if self._engram_slot < 0 or not hidden.is_cuda:
+            return None
+        layouts = getattr(forward_batch, "hy4f_layouts", None)
+        if layouts is None:
+            return None
+        global_hashes = layouts.get("engram_global_hashes")
+        if global_hashes is None:
+            return None
+        from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+        from sglang.srt.layers.cp.utils import get_cp_strategy
+
+        cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if not isinstance(cp_meta, InterleaveContextParallelMetadata):
+            return None
+        strategy = get_cp_strategy()
+        cp_size = int(strategy.cp_size)
+        cp_rank = int(strategy.cp_rank)
+        tp_group = get_parallel().tp_group
+        if (
+            tp_group is None
+            or tp_group.world_size != cp_size
+            or cp_size <= 1
+            or tp_group.rank_in_group != cp_rank
+        ):
+            return None
+        local_width = self.local_heads * self.head_dim
+        if local_width * cp_size != self.total_width:
+            return None
+        local_padded = int(hidden.shape[0])
+        if local_padded == 0:
+            return hidden
+        total_tokens = int(cp_meta.total_seq_lens)
+        if cp_size * local_padded < total_tokens:
+            return None
+        logical_lens = cp_meta.per_rank_logical_token or cp_meta.per_rank_actual_token
+        local_logical = int(logical_lens[cp_rank])
+
+        # Reorder global hashes into [cp_size, local_padded, n_engram_layers, n_cols] once per step
+        by_rank_key = ("engram_hashes_by_rank", local_padded)
+        hashes_by_rank = layouts.get(by_rank_key)
+        if hashes_by_rank is None:
+            target_len = cp_size * local_padded
+            g = global_hashes[:total_tokens]
+            if g.shape[0] < target_len:
+                pad = g.new_full((target_len - g.shape[0], *g.shape[1:]), -1)
+                g = torch.cat([g, pad], dim=0)
+            hashes_by_rank = (
+                g.view(local_padded, cp_size, *g.shape[1:]).transpose(0, 1).contiguous()
+            )
+            layouts[by_rank_key] = hashes_by_rank
+
+        layer_hashes_by_rank = (
+            hashes_by_rank[:, :, self._engram_slot, :]
+            .reshape(cp_size * local_padded, -1)
+            .contiguous()
+        )
+        x_send = self._lookup(layer_hashes_by_rank, hidden.dtype, True).contiguous()
+        x_recv = torch.empty_like(x_send)
+        torch.distributed.all_to_all_single(x_recv, x_send, group=tp_group.device_group)
+        x_local_full = (
+            x_recv.view(cp_size, local_padded, local_width)
+            .transpose(0, 1)
+            .reshape(local_padded, self.total_width)
+            .contiguous()
+        )
+        w_full, b_full = self._get_fused_kv_full(tp_group)
+        kv_local = F.linear(x_local_full, w_full, b_full)
+        hashes_local = hashes_by_rank[cp_rank, :, self._engram_slot, :].contiguous()
+        out = self._combine(kv_local, hidden, hashes_local)
+        if local_padded > local_logical:
+            out[local_logical:].zero_()
+        return out
+
+    def _forward_full(self, hidden: torch.Tensor, hashes: torch.Tensor) -> torch.Tensor:
+        """hidden [T, hc_mult, dim]; hashes [T, n_hash_cols] of this layer."""
+        if hidden.shape[0] == 0:
+            return hidden
+        return self._combine(self._project(hashes, hidden.dtype, hidden.is_cuda), hidden, hashes)
+
+    def _project(self, hashes, dtype, use_native):
+        x = self._lookup(hashes, dtype, use_native)
+        # The 4 key projections and the value projection share their input: one
+        # GEMM and one all-reduce for all of them.
+        return _maybe_all_reduce(F.linear(x, *self._get_fused_kv()))
 
     def _combine(self, kv, hidden, hashes):
         if hidden.shape[0] == 0:
@@ -1273,9 +1687,49 @@ class HYV4FlashAttention(HYV4Attention):
             and (self.is_window_layer or not config.dsa_skip_attn_post_norm)
             else None
         )
+        # _HCU_HY4_FLASH_PD_SEED: HYV4FlashAttention subclasses upstream
+        # sglang.srt.models.hunyuan_v4.HYV4Attention, which does not wire
+        # DFLY PD seed top-k capture.
+        from sglang.srt.environ import envs
+
+        self.capture_pd_seed = envs.SGLANG_HY4_DFLY_PD_SEED.get()
 
     def should_run_indexer(self, prev_topk_indices=None) -> bool:
         return True
+
+    def forward_absorb_core(
+        self,
+        q_pe,
+        k_pe,
+        q_nope_out,
+        k_nope,
+        forward_batch,
+        zero_allocator,
+        positions,
+        topk_indices,
+        *args,
+        **kwargs,
+    ):
+        if (
+            self.capture_pd_seed
+            and not self.is_window_layer
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            from hcu_sglang.speculative_dfly.pd_seed import capture_prefill_topk
+
+            capture_prefill_topk(self.layer_id, topk_indices, forward_batch)
+        return super().forward_absorb_core(
+            q_pe,
+            k_pe,
+            q_nope_out,
+            k_nope,
+            forward_batch,
+            zero_allocator,
+            positions,
+            topk_indices,
+            *args,
+            **kwargs,
+        )
 
     @property
     def out_norm(self):
@@ -1616,6 +2070,7 @@ class HYV4FlashModel(nn.Module):
                     layer_number,
                     f"{prefix}.layers.{layer_number - 1}.engram_layer",
                 )
+                layer.engram_layer._engram_slot = index
                 self.engram_index[layer_number - 1] = index
         self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -1630,13 +2085,28 @@ class HYV4FlashModel(nn.Module):
         )
         if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
             self.rope_store.write(positions, forward_batch.out_cache_loc)
+        forward_batch.hy4f_layouts = {}
         hashes = None
         if self.engram_hasher is not None:
             hash_ids = forward_batch.input_ids if cp_runtime.active(forward_batch) else input_ids
             hashes = self.engram_hasher(hash_ids, forward_batch, mm_pad_ids)
             if cp_runtime.active(forward_batch):
+                forward_batch.hy4f_layouts["engram_global_hashes"] = hashes
                 hashes = cp_runtime.shard(hashes, forward_batch)
-        forward_batch.hy4f_layouts = {}
+            elif dp_runtime.active() and os.environ.get("HCU_HY4_FLASH_DP_ENGRAM_ALLTOALL", "1") != "0":
+                _counts = getattr(forward_batch, "hy4_dp_token_counts", None)
+                _tp_group = get_parallel().tp_group
+                _ws = int(_tp_group.world_size) if _tp_group is not None else 1
+                _width = max(_counts) if _counts else int(hashes.shape[0])
+                if _ws > 1 and _width > 0:
+                    _loc = hashes.new_full((_width, *hashes.shape[1:]), -1)
+                    if hashes.shape[0] > 0:
+                        _loc[: hashes.shape[0]].copy_(hashes)
+                    _out = hashes.new_empty((_ws * _width, *hashes.shape[1:]))
+                    torch.distributed.all_gather_into_tensor(
+                        _out, _loc, group=_tp_group.device_group
+                    )
+                    forward_batch.hy4f_layouts["engram_dp_full_hashes_padded"] = (_out, _width)
         zero_allocator = BumpAllocator(
             buffer_size=2 * len(self.layers),
             dtype=torch.float32,
@@ -1852,6 +2322,15 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
             self.visual.load_weights(vision_weights)
         if model.engram_hasher is not None and not model.engram_hasher._loaded:
             raise ValueError("Hy4-Flash checkpoint is missing the Engram lookup_table")
+        # dp_engram_prewarm: Pre-replicate 4x FlashEngram projections (188 MB total) once at weight load
+        # so every DP8 rank has _fused_kv_full ready before CUDA Graph capture & warmup.
+        if dp_runtime.active() and os.environ.get("HCU_HY4_FLASH_DP_ENGRAM_ALLTOALL", "1") != "0":
+            tp_group = get_parallel().tp_group
+            if tp_group is not None and tp_group.world_size > 1:
+                for i in getattr(model, "engram_index", ()):
+                    el = getattr(model.layers[i], "engram_layer", None)
+                    if el is not None:
+                        el._get_fused_kv_full(tp_group)
 
     def _load_engram(self, name: str, value: torch.Tensor):
         prefix, leaf = name.split(".engram_layer.", 1)

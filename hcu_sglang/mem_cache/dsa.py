@@ -299,20 +299,45 @@ def around_compute_dsa_indexer_cell_size(
 
 
 def after_hybrid_swa_init(result: Any, configurator: Any, kvc: Any):
-    if not _should_use_bf16_index_cache(kvc.kv_cache_dtype):
-        return result
-
+    # _HCU_HYBRID_SWA_FP8_CELL_SIZE
     from sglang.srt.configs.model_config import (
+        AttentionArch,
         get_dsa_index_head_dim,
         is_deepseek_dsa,
     )
 
     if not is_deepseek_dsa(kvc.model_config.hf_config):
         return result
-    index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
-    quantized_bytes = index_head_dim + index_head_dim // 128 * 4
-    bf16_bytes = _index_cache_bytes_per_token(kvc.kv_cache_dtype, index_head_dim)
-    configurator._full_per_token += bf16_bytes - quantized_bytes
+
+    dirty = False
+    if _should_use_bf16_index_cache(kvc.kv_cache_dtype):
+        index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
+        quantized_bytes = index_head_dim + index_head_dim // 128 * 4
+        bf16_bytes = _index_cache_bytes_per_token(kvc.kv_cache_dtype, index_head_dim)
+        configurator._full_per_token += bf16_bytes - quantized_bytes
+        dirty = True
+
+    if (
+        is_hcu()
+        and kvc.model_config.attention_arch == AttentionArch.MLA
+        and kvc.kv_cache_dtype == torch.float8_e4m3fn
+    ):
+        from sglang.srt.mem_cache.kv_cache_configurator import calculate_mla_kv_cache_dim
+
+        kv_size = torch._utils._element_size(kvc.kv_cache_dtype)
+        fp8_swa_bytes = (
+            calculate_mla_kv_cache_dim(
+                model_config=kvc.model_config,
+                kv_cache_dtype=kvc.kv_cache_dtype,
+            )
+            * kv_size
+        )
+        if fp8_swa_bytes != configurator._swa_per_token:
+            configurator._swa_per_token = fp8_swa_bytes
+            dirty = True
+
+    if dirty and hasattr(configurator, "_recompute_cell_size"):
+        configurator._recompute_cell_size()
     return result
 
 

@@ -38,7 +38,19 @@ def after_prefill_bootstrap_queue_init(result: Any, queue: Any, *args, **kwargs)
         )
         return result
 
+    # _HCU_SWAKVPOOL_PREFILL_FULL_CAP
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
     swa_limit = getattr(model_runner, "swa_max_total_num_tokens", None)
+    _chunk = getattr(queue.scheduler, "chunked_prefill_size", None) or 0
+    _win = getattr(queue.scheduler, "sliding_window_size", None) or 0
+    if (
+        isinstance(queue.token_to_kv_pool, SWAKVPool)
+        and swa_limit is not None
+        and _chunk > 0
+        and _chunk + _win < swa_limit
+    ):
+        queue.max_total_num_tokens = model_runner.full_max_total_num_tokens
+        return result
     if swa_limit is not None:
         queue.max_total_num_tokens = min(queue.max_total_num_tokens, swa_limit)
     return result
