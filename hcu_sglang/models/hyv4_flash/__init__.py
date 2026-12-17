@@ -88,6 +88,8 @@ def register_hooks():
     register_dfly()
     from hcu_sglang.models import hyv4_dp
     hyv4_dp.register_hooks()
+    from . import prefill_lpm_fastpath
+    prefill_lpm_fastpath.register_hooks()
     from transformers import AutoConfig
     from .config import HYV4FlashConfig, HYV4FlashTextConfig
     try:
