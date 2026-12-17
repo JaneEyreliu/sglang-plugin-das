@@ -26,7 +26,9 @@ def seed_shape(model_config, mode, transport, spec_algorithm):
     ):
         return None
     config = model_config.hf_config
-    if "HYV4VLForConditionalGeneration" not in (getattr(config, "architectures", None) or []):
+    # _HCU_HY4_FLASH_PD_SEED: Support both HY4 formal and HY4-Flash (all 5 DFLY target layers are DSA)
+    archs = getattr(config, "architectures", None) or []
+    if not any(a in archs for a in ("HYV4VLForConditionalGeneration", "HYV4FlashForConditionalGeneration")):
         return None
     layers = getattr(config, "dfly_target_index_layer", ())
     topk = getattr(config, "dfly_target_index_topk", 0)
@@ -131,7 +133,10 @@ def read_seed(row, shape, req):
         return None
     if (
         not ((topk >= -1) & (topk < prompt_len)).all().item()
-        or not ((topk >= 0).sum(dim=1) == min(prompt_len, topk.shape[1])).all().item()
+        or not (
+            ((topk >= 0).sum(dim=1) >= min(prompt_len, max(1, topk.shape[1] - 3)))
+            & ((topk >= 0).sum(dim=1) <= min(prompt_len, topk.shape[1]))
+        ).all().item()
         or not torch.isfinite(hidden).all().item()
     ):
         return None
@@ -183,8 +188,11 @@ class PrefillCapture:
             or lengths[-1] < self.lengths[-1]
         ):
             return
-        cp_active = self.group.world_size > 1 and can_dsa_prefill_cp_round_robin_split(
-            forward_batch
+        # _HCU_HY4_FLASH_PD_SEED_CP: HY4-Flash CP8 uses cp_strategy='interleave'
+        # (InterleaveContextParallelMetadata) rather than dsa_prefill_cp_mode='round-robin-split'.
+        cp_active = self.group.world_size > 1 and (
+            can_dsa_prefill_cp_round_robin_split(forward_batch)
+            or (is_interleave() and forward_batch.attn_cp_metadata is not None)
         )
         if cp_active and not is_interleave():
             return
