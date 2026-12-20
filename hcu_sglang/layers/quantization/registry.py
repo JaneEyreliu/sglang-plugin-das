@@ -101,7 +101,16 @@ class LazySlimQuantCompressedTensorsMarlinConfig(metaclass=_LazyCompressedConfig
         return None
 
 
-def install_quantization_method() -> bool:
+def install_quantization_method(requested: str | None = None) -> bool:
+    """Register the plugin's quantization configs.
+
+    ``requested`` is the quantization name the launch resolves to, when the caller knows
+    it. A name another provider registered first is left to that provider: the hcu-adapter
+    slimquant bridge (``HCU_SLIMQUANT=1``, its default) registers ``slimquant_w4a8`` at
+    bootstrap, and raising on it failed every launch of an image carrying both packages
+    (release 1.0.0, bf16 checkpoints included). Only a launch that resolves to one of our
+    names may not run on the other implementation and still raises.
+    """
     quantization = sys.modules.get("sglang.srt.layers.quantization")
     if quantization is None:
         return False
@@ -112,18 +121,30 @@ def install_quantization_method() -> bool:
         SLIMQUANT_MARLIN_NAME: LazySlimQuantW4A8Int8MarlinConfig,
         "slimquant_marlin": LazySlimQuantCompressedTensorsMarlinConfig,
     }
+    # ModelConfig._verify_quantization lowercases the method after this hook.
+    if isinstance(requested, str):
+        requested = requested.lower()
+    on_our_names = isinstance(requested, str) and requested in _HCU_QUANTIZATION_NAMES
+    registries = (
+        quantization.BASE_QUANTIZATION_METHODS,
+        quantization.QUANTIZATION_METHODS,
+    )
     for name, config in methods.items():
-        for registry in (
-            quantization.BASE_QUANTIZATION_METHODS,
-            quantization.QUANTIZATION_METHODS,
-        ):
-            existing = registry.get(name)
-            if existing is not None and existing is not config:
+        foreign = [
+            existing
+            for registry in registries
+            for existing in (registry.get(name),)
+            if existing is not None and existing is not config
+        ]
+        if foreign:
+            if on_our_names and not (requested == SLIMQUANT_MARLIN_NAME and name == SLIMQUANT_NAME):
                 raise RuntimeError(
-                    f"Quantization {name!r} is already registered by {existing!r}; "
+                    f"Quantization {name!r} is already registered by {foreign[0]!r}; "
                     "disable the other provider. With hcu-adapter, set "
                     "HCU_SLIMQUANT=0 before starting Python."
                 )
+            continue
+        for registry in registries:
             registry.setdefault(name, config)
 
     quark_config = getattr(quantization, "QuarkConfig", None)
@@ -144,16 +165,16 @@ def install_quantization_method() -> bool:
 def around_get_quantization_config(
     original: Callable[..., Any], quantization: str
 ):
-    install_quantization_method()
+    install_quantization_method(quantization)
     return original(quantization)
 
 
 def around_verify_quantization(original: Callable[..., Any], model_config):
-    install_quantization_method()
     requested = getattr(model_config, "quantization", None)
     if requested is None:
         checkpoint_config = model_config._parse_quant_hf_config() or {}
         requested = checkpoint_config.get("quant_method")
+    install_quantization_method(requested)
     if requested not in _HCU_QUANTIZATION_NAMES:
         return original(model_config)
 
