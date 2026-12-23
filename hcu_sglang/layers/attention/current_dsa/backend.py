@@ -156,6 +156,58 @@ def _all_gather_dsa_trtllm_fp8_kv(
     ).view(kv_dtype)
     return kv.split((kv_lora_rank, qk_rope_head_dim), dim=-1)
 
+import triton
+import triton.language as tl
+
+@triton.jit
+def _hcu_pad_q_heads_kernel(
+    src_ptr,
+    dst_ptr,
+    src_stride_r,
+    src_stride_h,
+    dst_stride_r,
+    dst_stride_h,
+    num_q_heads: tl.constexpr,
+    target_q_heads: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    r = tl.program_id(0)
+    h = tl.program_id(1)
+    d = tl.arange(0, BLOCK_D)
+    mask = d < HEAD_DIM
+    if h < num_q_heads:
+        v = tl.load(src_ptr + r * src_stride_r + h * src_stride_h + d, mask=mask, other=0)
+    else:
+        v = tl.zeros((BLOCK_D,), dtype=src_ptr.dtype.element_ty)
+    tl.store(dst_ptr + r * dst_stride_r + h * dst_stride_h + d, v, mask=mask)
+
+
+def _hcu_pad_q_heads(q_all: torch.Tensor, target_q_heads: int) -> torch.Tensor:
+    rows, seq_q, num_q_heads, head_dim = q_all.shape
+    out = torch.empty(
+        (rows, seq_q, target_q_heads, head_dim), dtype=q_all.dtype, device=q_all.device
+    )
+    if rows == 0 or seq_q == 0:
+        return out
+    q_flat = q_all.view(rows * seq_q, num_q_heads, head_dim)
+    o_flat = out.view(rows * seq_q, target_q_heads, head_dim)
+    block_d = triton.next_power_of_2(head_dim)
+    _hcu_pad_q_heads_kernel[(rows * seq_q, target_q_heads)](
+        q_flat,
+        o_flat,
+        q_flat.stride(0),
+        q_flat.stride(1),
+        o_flat.stride(0),
+        o_flat.stride(1),
+        num_q_heads=num_q_heads,
+        target_q_heads=target_q_heads,
+        HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out
+
 @dataclass(frozen=True)
 class DSAMetadata:
     page_size: int
@@ -2835,7 +2887,7 @@ class DeepseekSparseAttnBackend(
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
             )
         elif dsa_impl == "flashmla_kv":
-            if not lightop_fused_q or q_all is None:
+            if q_all is None:
                 q_all = self._concat_mla_q(q_nope, q_rope, layer, forward_batch)
             return self._forward_flashmla_kv(
                 q_all=q_all,
@@ -3037,7 +3089,7 @@ class DeepseekSparseAttnBackend(
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
             )
         elif dsa_impl == "flashmla_kv":
-            if not lightop_fused_q or q_all is None:
+            if q_all is None:
                 q_all = self._concat_mla_q(q_nope, q_rope, layer, forward_batch)
             return self._forward_flashmla_kv(
                 q_all=q_all,
@@ -3239,12 +3291,12 @@ class DeepseekSparseAttnBackend(
 
         sink_input = attn_sink
         if need_padding and attn_sink is not None:
-            key = (attn_sink.data_ptr(), required_padding)
+            key = (attn_sink.data_ptr(), num_heads, required_padding, attn_sink._version)
             sink_input = self._sink_pad_cache.get(key)
             if sink_input is None:
                 sink_input = attn_sink.new_zeros(required_padding)
+                sink_input[:num_heads].copy_(attn_sink)
                 self._sink_pad_cache[key] = sink_input
-            sink_input[:num_heads].copy_(attn_sink)
 
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
         indices_input = page_table_1.unsqueeze(1)
@@ -3781,10 +3833,17 @@ class DeepseekSparseAttnBackend(
             self._hcu_flashmla_decode_h16_runtime_logged = True
         if target_q_heads != num_q_heads:
             # Pad q heads to match FlashMLA decode supported head-count variants.
-            q_input = q_all.new_zeros(
-                q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
-            )
-            q_input[:, :, :num_q_heads, :] = q_all
+            if (
+                _is_hcu
+                and q_all.stride(-1) == 1
+                and os.environ.get("SGLANG_HCU_FLASHMLA_FUSED_Q_PAD", "0") == "1"
+            ):
+                q_input = _hcu_pad_q_heads(q_all, target_q_heads)
+            else:
+                q_input = q_all.new_zeros(
+                    q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
+                )
+                q_input[:, :, :num_q_heads, :] = q_all
         else:
             q_input = q_all
 
@@ -3818,32 +3877,61 @@ class DeepseekSparseAttnBackend(
         num_valid = get_flashmla_kv_valid_rows(forward_batch, num_total)
         needs_repad = _is_hcu and num_valid is not None
         if is_narrow_swa:
-            cache_seqlens = cache_seqlens.clamp_max(actual_topk)
+            clamp_cache = (
+                getattr(forward_batch, "hy4f_layouts", None)
+                if os.environ.get("SGLANG_HCU_SWA_CACHE_STEP_TENSORS", "1") != "0"
+                else None
+            )
+            if clamp_cache is not None:
+                ckey = ("swa_clamp_seqlens", id(cache_seqlens), actual_topk)
+                clamped = clamp_cache.get(ckey)
+                if clamped is None:
+                    clamped = cache_seqlens.clamp_max(actual_topk)
+                    clamp_cache[ckey] = clamped
+                cache_seqlens = clamped
+            else:
+                cache_seqlens = cache_seqlens.clamp_max(actual_topk)
             swa_cache = getattr(self, "_swa_flashmla_metadata_cache", None)
             if swa_cache is None:
                 swa_cache = {}
                 self._swa_flashmla_metadata_cache = swa_cache
             eff_rows = num_valid if needs_repad else num_total
-            swa_key = (eff_rows, target_q_heads, actual_topk)
+            swa_key = (eff_rows, int(q_input.shape[1]), target_q_heads, actual_topk)
             flashmla_metadata = swa_cache.get(swa_key)
             if flashmla_metadata is None:
                 flashmla_metadata = self._compute_flashmla_metadata(
                     cache_seqlens=cache_seqlens[:eff_rows] if needs_repad else cache_seqlens,
-                    seq_len_q=1,
+                    seq_len_q=int(q_input.shape[1]),
                     num_heads_q=target_q_heads,
                     topk=actual_topk,
                 )
                 swa_cache[swa_key] = flashmla_metadata
+        elif _is_hcu and target_q_heads != self.flashmla_kv_num_q_heads:
+            alt_cache = getattr(self, "_swa_flashmla_metadata_cache", None)
+            if alt_cache is None:
+                alt_cache = {}
+                self._swa_flashmla_metadata_cache = alt_cache
+            eff_rows = num_valid if needs_repad else num_total
+            alt_key = (eff_rows, int(q_input.shape[1]), target_q_heads, expected_topk)
+            flashmla_metadata = alt_cache.get(alt_key)
+            if flashmla_metadata is None:
+                flashmla_metadata = self._compute_flashmla_metadata(
+                    cache_seqlens=cache_seqlens[:eff_rows] if needs_repad else cache_seqlens,
+                    seq_len_q=int(q_input.shape[1]),
+                    num_heads_q=target_q_heads,
+                    topk=expected_topk,
+                )
+                alt_cache[alt_key] = flashmla_metadata
         else:
             flashmla_metadata = metadata.flashmla_metadata
         if needs_repad:
             q_input = q_input[:num_valid]
             indices = indices[:num_valid]
             cache_seqlens = cache_seqlens[:num_valid]
-            if num_valid > 0 and not is_narrow_swa:
+            if num_valid > 0 and not is_narrow_swa and not (_is_hcu and target_q_heads != self.flashmla_kv_num_q_heads):
                 flashmla_metadata = self._compute_flashmla_metadata(
                     cache_seqlens=cache_seqlens,
-                    seq_len_q=1,
+                    seq_len_q=int(q_input.shape[1]),
                     num_heads_q=target_q_heads,
                     topk=expected_topk,
                 )
@@ -3858,9 +3946,21 @@ class DeepseekSparseAttnBackend(
             if attn_sink_kv is not None and target_q_heads != num_q_heads:
                 # Match the padded q-head count; the padded heads' output is
                 # trimmed after the kernel, so the pad sink value is inert.
-                sink_padded = attn_sink_kv.new_zeros(target_q_heads)
-                sink_padded[:num_q_heads] = attn_sink_kv
-                attn_sink_kv = sink_padded
+                if (
+                    _is_hcu
+                    and os.environ.get("SGLANG_HCU_FLASHMLA_CACHE_SINK_PAD", "1") != "0"
+                ):
+                    skey = (attn_sink_kv.data_ptr(), num_q_heads, target_q_heads, attn_sink_kv._version)
+                    sink_padded = self._sink_pad_cache.get(skey)
+                    if sink_padded is None:
+                        sink_padded = attn_sink_kv.new_zeros(target_q_heads)
+                        sink_padded[:num_q_heads].copy_(attn_sink_kv)
+                        self._sink_pad_cache[skey] = sink_padded
+                    attn_sink_kv = sink_padded
+                else:
+                    sink_padded = attn_sink_kv.new_zeros(target_q_heads)
+                    sink_padded[:num_q_heads] = attn_sink_kv
+                    attn_sink_kv = sink_padded
             o, lse = flash_mla_with_kvcache(
                 q=q_input,
                 k_cache=kv_cache,
@@ -4684,6 +4784,12 @@ class DeepseekSparseAttnBackend(
         return self.flashmla_kv_num_q_heads
 
     def _flashmla_kv_target_q_heads_for_runtime(self, num_q_heads: int) -> int:
+        if (
+            _is_hcu
+            and num_q_heads == 32
+            and os.environ.get("SGLANG_HCU_FLASHMLA_NATIVE_H32", "1") != "0"
+        ):
+            return 32
         if num_q_heads <= self.flashmla_kv_num_q_heads:
             return self.flashmla_kv_num_q_heads
         if num_q_heads <= 64:

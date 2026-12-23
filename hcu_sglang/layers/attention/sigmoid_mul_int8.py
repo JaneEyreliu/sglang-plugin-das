@@ -114,3 +114,49 @@ def sigmoid_mul_per_token_int8_quant(
                     *args, width, head_dim, triton.next_power_of_2(width), num_warps=4
                 )
     return quantized, scales
+
+
+@triton.jit
+def _sigmoid_mul_int8_2seg_kernel(
+    attn_ptr,
+    gate_ptr,
+    quant_ptr,
+    scale_ptr,
+    HALF: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, HALF)
+    base = row * (2 * HALF)
+    a0 = tl.load(attn_ptr + base + col).to(tl.float32)
+    g0 = tl.load(gate_ptr + base + col).to(tl.float32)
+    x0 = (a0 * tl.sigmoid(g0)).to(attn_ptr.dtype.element_ty).to(tl.float32)
+    a1 = tl.load(attn_ptr + base + HALF + col).to(tl.float32)
+    g1 = tl.load(gate_ptr + base + HALF + col).to(tl.float32)
+    x1 = (a1 * tl.sigmoid(g1)).to(attn_ptr.dtype.element_ty).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.maximum(tl.abs(x0), tl.abs(x1)), axis=0), 1e-10)
+    inv = 127.0 / amax
+    tl.store(quant_ptr + base + col, libdevice.nearbyint(x0 * inv).to(tl.int8))
+    tl.store(quant_ptr + base + HALF + col, libdevice.nearbyint(x1 * inv).to(tl.int8))
+    tl.store(scale_ptr + row, amax / 127.0)
+
+
+def fuse_sigmoid_mul_int8_quant(
+    attn_output: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contiguous 2D BF16 attn * sigmoid(gate) -> (int8, fp32 scale) for HY4-Flash."""
+    tokens, width = attn_output.shape
+    if width in (8192, 16384) and tokens > 0:
+        quantized = torch.empty((tokens, width), dtype=torch.int8, device=attn_output.device)
+        scales = torch.empty((tokens, 1), dtype=torch.float32, device=attn_output.device)
+        warps = 8 if width == 8192 else 16
+        with torch.cuda.device(attn_output.device):
+            _sigmoid_mul_int8_2seg_kernel[(tokens,)](
+                attn_output,
+                gate,
+                quantized,
+                scales,
+                HALF=width // 2,
+                num_warps=warps,
+            )
+        return quantized, scales
+    return sigmoid_mul_per_token_int8_quant(attn_output, gate)

@@ -538,6 +538,33 @@ class FlashIndexPool(nn.Module):
             mrope_section=self.mrope_section,
         )
 
+    def _verify_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
+        """Target-verify: one fused Triton kernel replaces token_key_norm +
+        raw_buf index_put + _verify_pool_groups (~26 micro-kernels) + _pool_write."""
+        raw_buf = self._raw_key_buffer(raw_key_proj.device)
+        buf, page_size = self._index_buffer()
+        rows = raw_key_proj.shape[0]
+        bs = forward_batch.batch_size
+        indexpool_kernels.indexpool_verify_update(
+            raw_key_proj,
+            self.token_key_norm.weight,
+            self.token_key_norm.eps,
+            forward_batch.out_cache_loc[:rows],
+            forward_batch.seq_lens[:bs],
+            layout.metadata.get_page_table_64(),
+            raw_buf,
+            *self._transposed_weights(),
+            self.intra_group_ape,
+            self.key_norm,
+            self.eps,
+            self.inv_freq,
+            buf,
+            page_size,
+            batch_size=bs,
+            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            mrope_section=self.mrope_section,
+        )
+
     def _update_cache(self, keys, forward_batch, layout: "_RowLayout"):
         raw_buf = self._raw_key_buffer(keys.device)
         out_loc = forward_batch.out_cache_loc[: keys.shape[0]].to(torch.int64)
@@ -762,6 +789,62 @@ class FlashIndexPool(nn.Module):
                 and hasattr(indexpool_kernels, "indexpool_topk_511")
             )
 
+            def _get_topk511_args(begin, end, device):
+                cache = getattr(layout, "_hcu_topk511_args", None)
+                if cache is None:
+                    cache = {}
+                    layout._hcu_topk511_args = cache
+                ckey = (begin, end, num_groups, self.ratio)
+                cached = cache.get(ckey)
+                if cached is not None:
+                    return cached
+                pos_c = positions[begin:end]
+                ke_c = (
+                    torch.where(pos_c >= 0, pos_c // self.ratio, 0)
+                    .clamp(0, num_groups)
+                    .to(torch.int32)
+                    .contiguous()
+                )
+                zeros_c = torch.zeros((end - begin,), dtype=torch.int32, device=device)
+                cached = (ke_c, zeros_c)
+                cache[ckey] = cached
+                return cached
+
+            offsets = _indexer_ragged_offsets(layout, forward_batch)
+            use_fused_topk_expand = (
+                use_fast_topk511
+                and chunk >= rows
+                and decode
+                and os.environ.get("SGLANG_HCU_INDEXPOOL_FUSED_TOPK_EXPAND", "1") != "0"
+                and hasattr(indexpool_kernels, "indexpool_topk_511_expand")
+            )
+            if use_fused_topk_expand:
+                logits = indexpool_kernels.indexpool_logits(
+                    q_fp8,
+                    weights,
+                    pages,
+                    row_to_batch,
+                    positions,
+                    buf,
+                    page_size,
+                    num_groups,
+                    verify_group_width=_verify_gw,
+                )
+                ke_c, zeros_c = _get_topk511_args(0, rows, logits.device)
+                idx512_c = torch.empty((rows, 512), dtype=torch.int32, device=logits.device)
+                indices = indexpool_kernels.indexpool_topk_511_expand(
+                    logits,
+                    ke_c,
+                    zeros_c,
+                    idx512_c,
+                    positions,
+                    pages,
+                    row_to_batch,
+                    offsets,
+                    self.index_topk,
+                )
+                return indices, None
+
             def score(begin, end):
                 logits = indexpool_kernels.indexpool_logits(
                     q_fp8[begin:end],
@@ -775,15 +858,8 @@ class FlashIndexPool(nn.Module):
                     verify_group_width=_verify_gw if (end - begin) == rows else 1,
                 )
                 if use_fast_topk511:
-                    pos_c = positions[begin:end]
-                    ke_c = (
-                        torch.where(pos_c >= 0, pos_c // self.ratio, 0)
-                        .clamp(0, num_groups)
-                        .to(torch.int32)
-                        .contiguous()
-                    )
+                    ke_c, zeros_c = _get_topk511_args(begin, end, logits.device)
                     m = end - begin
-                    zeros_c = torch.zeros((m,), dtype=torch.int32, device=logits.device)
                     idx512_c = torch.empty((m, 512), dtype=torch.int32, device=logits.device)
                     val_c = torch.empty((m, count), dtype=torch.float32, device=logits.device)
                     idx_c = torch.empty((m, count), dtype=torch.int64, device=logits.device)
@@ -1026,6 +1102,16 @@ class FlashIndexPool(nn.Module):
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
         if forward_batch.forward_mode.is_decode():
             self._decode_update_cache(raw_key_proj, forward_batch, layout)
+        elif (
+            forward_batch.forward_mode.is_target_verify()
+            and self.ratio == 4
+            and forward_batch.batch_size > 0
+            and raw_key_proj.shape[0] % forward_batch.batch_size == 0
+            and raw_key_proj.stride(1) == 1
+            and os.environ.get("SGLANG_HCU_INDEXPOOL_FUSED_VERIFY_UPDATE", "1") != "0"
+            and hasattr(indexpool_kernels, "indexpool_verify_update")
+        ):
+            self._verify_update_cache(raw_key_proj, forward_batch, layout)
         else:
             keys = self.token_key_norm(raw_key_proj)
             self._update_cache(keys, forward_batch, layout)
@@ -1778,16 +1864,30 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
     def out_norm(self):
         return self.post_fc2_norm
 
-    def forward(self, x, forward_batch=None, apply_out_norm=True):
+    def forward(
+        self,
+        x,
+        forward_batch=None,
+        apply_out_norm=True,
+        input_quant_args=None,
+    ):
         if cp_runtime.active(forward_batch) and not self._replicated:
             full = cp_runtime.gather(x, forward_batch)
             return cp_runtime.shard(self._forward_full(full, forward_batch, apply_out_norm), forward_batch)
-        return self._forward_full(x, forward_batch, apply_out_norm)
+        return self._forward_full(
+            x, forward_batch, apply_out_norm, input_quant_args=input_quant_args
+        )
 
-    def _forward_full(self, x, forward_batch=None, apply_out_norm=True):
+    def _forward_full(
+        self, x, forward_batch=None, apply_out_norm=True, input_quant_args=None
+    ):
         if x.shape[0] == 0:
             return x
-        out = super().forward(x)
+        out = (
+            super().forward(x, input_quant_args=input_quant_args)
+            if input_quant_args is not None
+            else super().forward(x)
+        )
         if apply_out_norm and self.post_fc2_norm is not None and out.shape[0] > 0:
             out = self.post_fc2_norm(out)
         return out
@@ -1873,26 +1973,192 @@ class HYV4FlashMoE(nn.Module):
     def out_norm(self):
         return self.combine_output_norm
 
-    def forward(self, hidden_states, forward_batch=None, apply_out_norm=True):
-        return self._forward_full(hidden_states, forward_batch, apply_out_norm)
+    def forward(
+        self,
+        hidden_states,
+        forward_batch=None,
+        apply_out_norm=True,
+        input_quant_args=None,
+    ):
+        return self._forward_full(
+            hidden_states,
+            forward_batch,
+            apply_out_norm,
+            input_quant_args=input_quant_args,
+        )
 
-    def _forward_full(self, hidden_states, forward_batch=None, apply_out_norm=True):
+    def _try_fused_router_topk(self, hidden_states):
+        from hcu_sglang.layers.moe.hcu_router_gemm import (
+            can_use_hcu_fused_router_sigmoid_topk,
+            hcu_fused_router_sigmoid_topk,
+            resolve_bf16_router_weight,
+        )
+        from sglang.srt.environ import envs as _envs
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        cfg = getattr(self.topk, "topk_config", None)
+        if cfg is None:
+            return None
+        if (
+            getattr(self.gate, "bias", None) is not None
+            or getattr(cfg, "custom_routing_function", None) is not None
+            or getattr(cfg, "output_format", None) not in (None, TopKOutputFormat.STANDARD)
+            or getattr(self.topk, "enable_waterfill", False)
+            or getattr(self.topk, "enable_eplb", False)
+            or getattr(self.topk, "expert_location_dispatch_info", None) is not None
+            or _envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+            or _envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+            or _envs.SGLANG_SIMULATED_EXPERT_BALANCE.get()
+        ):
+            return None
+        weight_bf16 = resolve_bf16_router_weight(self.gate)
+        if weight_bf16 is None:
+            return None
+        if not can_use_hcu_fused_router_sigmoid_topk(
+            hidden_states,
+            weight_bf16,
+            cfg.correction_bias,
+            topk=cfg.top_k,
+            scoring_func=cfg.scoring_func,
+            num_expert_group=cfg.num_expert_group,
+            topk_group=cfg.topk_group,
+            num_fused_shared_experts=cfg.num_fused_shared_experts,
+        ):
+            return None
+        use_int64_ids = (
+            os.environ.get("SGLANG_HCU_ROUTER_INT64_IDS", "1") != "0"
+            and get_moe_a2a_backend().is_deepep()
+        )
+        weights, ids, logits = hcu_fused_router_sigmoid_topk(
+            hidden_states,
+            weight_bf16,
+            cfg.correction_bias,
+            topk=cfg.top_k,
+            renormalize=cfg.renormalize,
+            routed_scaling_factor=cfg.routed_scaling_factor or 1.0,
+            apply_routed_scaling_factor_on_output=cfg.apply_routed_scaling_factor_on_output,
+            renormalize_epsilon=getattr(cfg, "renormalize_epsilon", 0.0) or 0.0,
+            ids_dtype=torch.int64 if use_int64_ids else torch.int32,
+        )
+        return StandardTopKOutput(topk_weights=weights, topk_ids=ids, router_logits=logits)
+
+    def _configure_post_combine_scale(self, scale: Optional[float]) -> bool:
+        disp = getattr(self.experts, "dispatcher", None)
+        if disp is None:
+            return False
+        targets = getattr(disp, "_inners", None) or [disp]
+        applied = False
+        for d in targets:
+            impl = getattr(d, "_low_latency_dispatcher", None) or getattr(d, "_deepep_dispatcher", None)
+            if impl is not None and hasattr(impl, "combine_b"):
+                impl._hcu_post_combine_scale = scale
+                applied = True
+        return applied
+
+    def _configure_between_dispatch_fn(self, fn) -> bool:
+        disp = getattr(self.experts, "dispatcher", None)
+        if disp is None:
+            return False
+        targets = getattr(disp, "_inners", None) or [disp]
+        applied = False
+        for d in targets:
+            impl = getattr(d, "_low_latency_dispatcher", None)
+            if impl is not None and hasattr(impl, "dispatch_b"):
+                impl._hcu_between_dispatch_fn = fn
+                applied = True
+        return applied
+
+    def _forward_full(
+        self,
+        hidden_states,
+        forward_batch=None,
+        apply_out_norm=True,
+        input_quant_args=None,
+    ):
         if hidden_states.shape[0] == 0:
             if not dp_runtime.active():
                 return hidden_states
             topk_output = self.topk.empty_topk_output(hidden_states.device, layer_id=self.layer_id)
         else:
-            router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_output = self._try_fused_router_topk(hidden_states)
+            if topk_output is None:
+                router_logits = self.gate(hidden_states)
+                topk_output = self.topk(hidden_states, router_logits)
         routed_input = hidden_states
         if self.routed_latent_down is not None:
             routed_input = self.routed_latent_down(hidden_states)[0]
-        routed = self.experts(routed_input, topk_output)
-        if (
+        need_post_scale = (
             get_moe_a2a_backend().is_deepep()
             and getattr(getattr(self.experts, "quant_method", None), "hcu_w4a8_hipc", False)
             and not self.experts.should_fuse_routed_scaling_factor_in_topk
+        )
+        fused_post_scale = False
+        if (
+            need_post_scale
+            and (
+                os.environ.get("SGLANG_HCU_DEEPEP_LL_FUSED_PAD_UNPAD", "1") != "0"
+                or os.environ.get("SGLANG_HCU_IPC_LL_ALL2ALL", "0") == "1"
+            )
         ):
+            fused_post_scale = self._configure_post_combine_scale(self.routed_scaling_factor)
+        shared_kwargs = (
+            {"input_quant_args": input_quant_args}
+            if input_quant_args is not None
+            else {}
+        )
+        overlap_shared = (
+            get_moe_a2a_backend().is_deepep()
+            and not cp_runtime.active(forward_batch)
+            and self._shared_replicated
+            and hidden_states.is_cuda
+            and hidden_states.shape[0] > 0
+            and os.environ.get("SGLANG_HCU_IPC_LL_ALL2ALL", "0") == "1"
+            and os.environ.get("SGLANG_HCU_IPC_LL_SHARED_OVERLAP", "0") == "1"
+        )
+        shared_async = None
+        shared_done_event = None
+        if overlap_shared:
+            sec_stream = getattr(HYV4FlashMoE, "_hcu_shared_stream", None)
+            if sec_stream is None or sec_stream.device != hidden_states.device:
+                sec_stream = torch.cuda.Stream(device=hidden_states.device)
+                HYV4FlashMoE._hcu_shared_stream = sec_stream
+            main_stream = torch.cuda.current_stream(hidden_states.device)
+            ev_fork = torch.cuda.Event()
+            ev_fork.record(main_stream)
+            sec_stream.wait_event(ev_fork)
+            hidden_states.record_stream(sec_stream)
+            if input_quant_args is not None:
+                for _t in (input_quant_args if isinstance(input_quant_args, (tuple, list)) else (input_quant_args,)):
+                    if isinstance(_t, torch.Tensor):
+                        _t.record_stream(sec_stream)
+            with torch.cuda.stream(sec_stream):
+                shared_async = self.shared_experts(hidden_states, **shared_kwargs)
+                shared_done_event = torch.cuda.Event()
+                shared_done_event.record(sec_stream)
+        split_shared_box = [None]
+        use_split_shared = (
+            not overlap_shared
+            and get_moe_a2a_backend().is_deepep()
+            and not cp_runtime.active(forward_batch)
+            and self._shared_replicated
+            and hidden_states.is_cuda
+            and hidden_states.shape[0] > 0
+            and os.environ.get("SGLANG_HCU_IPC_LL_ALL2ALL", "0") == "1"
+            and os.environ.get("SGLANG_HCU_IPC_LL_SPLIT_PHASE", "0") == "1"
+        )
+        split_hook_set = False
+        if use_split_shared:
+            def _run_shared_between_dispatch():
+                split_shared_box[0] = self.shared_experts(hidden_states, **shared_kwargs)
+            split_hook_set = self._configure_between_dispatch_fn(_run_shared_between_dispatch)
+        try:
+            routed = self.experts(routed_input, topk_output)
+        finally:
+            if split_hook_set:
+                self._configure_between_dispatch_fn(None)
+            if fused_post_scale:
+                self._configure_post_combine_scale(None)
+        if need_post_scale and not fused_post_scale:
             routed = routed * self.routed_scaling_factor
         # The replicated up projection is linear, so project each rank's partial
         # latent sum and reduce it together with the shared expert's partial
@@ -1901,14 +2167,32 @@ class HYV4FlashMoE(nn.Module):
             routed = self.routed_latent_up(routed)[0]
         if cp_runtime.active(forward_batch):
             if self._shared_replicated:
-                out = routed + self.shared_experts(hidden_states)
+                out = routed + self.shared_experts(hidden_states, **shared_kwargs)
             else:
                 full = cp_runtime.gather(hidden_states, forward_batch)
                 shared = _maybe_all_reduce(self.shared_experts(full))
                 out = routed + cp_runtime.shard(shared, forward_batch)
         elif get_moe_a2a_backend().is_deepep():
-            shared = self.shared_experts(hidden_states)
-            out = routed + (shared if self._shared_replicated else _maybe_all_reduce(shared))
+            if shared_async is not None:
+                main_stream = torch.cuda.current_stream(hidden_states.device)
+                main_stream.wait_event(shared_done_event)
+                shared_async.record_stream(main_stream)
+                shared = shared_async
+            elif split_shared_box[0] is not None:
+                shared = split_shared_box[0]
+            else:
+                shared = self.shared_experts(hidden_states, **shared_kwargs)
+            if not self._shared_replicated:
+                shared = _maybe_all_reduce(shared)
+            if (
+                not apply_out_norm
+                and os.environ.get("SGLANG_HCU_IHC_FUSED_RESIDUAL_ADD", "1") != "0"
+                and routed.is_cuda
+                and routed.dtype == torch.bfloat16
+                and 1 <= routed.shape[0] <= 64
+            ):
+                return (routed, shared)
+            out = routed + shared
         else:
             out = _maybe_all_reduce(routed + self.shared_experts(hidden_states))
         if apply_out_norm and self.combine_output_norm is not None:
@@ -1941,7 +2225,15 @@ class HYV4FlashDecoderLayer(nn.Module):
         self.engram_layer: Optional[FlashEngram] = None
 
     @staticmethod
-    def _ihc_pre(hc_layer, norm, residual, output=None, post=None, out_norm=None):
+    def _ihc_pre(
+        hc_layer,
+        norm,
+        residual,
+        output=None,
+        post=None,
+        out_norm=None,
+        emit_int8: bool = False,
+    ):
         """iHC pre and the block's input RMSNorm, with the previous block's
         output RMSNorm (`out_norm`) and iHC post folded in when given."""
         p = hc_layer.hc_pre
@@ -1959,11 +2251,14 @@ class HYV4FlashDecoderLayer(nn.Module):
             norm.variance_epsilon,
             out_norm.weight if out_norm is not None else None,
             out_norm.variance_epsilon if out_norm is not None else 0.0,
+            emit_int8=emit_int8,
         )
 
     @staticmethod
     def _finish_post(residual, pending):
         output, post, out_norm = pending
+        if isinstance(output, tuple):
+            output = output[0] + output[1]
         if out_norm is not None:
             output = out_norm(output)
         return fused_hy4_ihc_post(output, residual, post)
@@ -1980,20 +2275,58 @@ class HYV4FlashDecoderLayer(nn.Module):
         """`pending` is the previous layer's (mlp output, post gates, deferred out
         norm); its iHC post is fused into this layer's iHC pre when possible."""
         defer_norm = ihc_fuses_out_norm(hidden_states.shape[0])
+        _fused_ihc_i8 = (
+            os.environ.get("SGLANG_HCU_IHC_FUSED_INT8_QUANT", "1") != "0"
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] > 0
+        )
+        _attn_can_i8 = (
+            _fused_ihc_i8
+            and hasattr(self.self_attn, "linear_gate")
+            and hasattr(self.self_attn, "fused_qkv_a_proj_with_mqa")
+            and getattr(self.self_attn, "_gate_backend", None) != "hpc"
+            and not getattr(self.self_attn, "gate_cp_shard_enabled", False)
+            and getattr(
+                getattr(self.self_attn.fused_qkv_a_proj_with_mqa, "quant_method", None),
+                "supports_prequantized_input",
+                False,
+            )
+        )
         if pending is not None and self.engram_layer is not None:
             hidden_states = self._finish_post(hidden_states, pending)
             pending = None
+        attn_qargs = None
         if pending is None:
             residual = self.hc_attn_layer.prepare_input(hidden_states)
             if self.engram_layer is not None:
                 residual = self.engram_layer(residual, engram_hashes, forward_batch)
-            residual, x, post = self._ihc_pre(
-                self.hc_attn_layer, self.input_layernorm, residual
-            )
+            if _attn_can_i8:
+                residual, x, post, attn_qargs = self._ihc_pre(
+                    self.hc_attn_layer,
+                    self.input_layernorm,
+                    residual,
+                    emit_int8=True,
+                )
+            else:
+                residual, x, post = self._ihc_pre(
+                    self.hc_attn_layer, self.input_layernorm, residual
+                )
         else:
-            residual, x, post = self._ihc_pre(
-                self.hc_attn_layer, self.input_layernorm, hidden_states, *pending
-            )
+            if _attn_can_i8:
+                residual, x, post, attn_qargs = self._ihc_pre(
+                    self.hc_attn_layer,
+                    self.input_layernorm,
+                    hidden_states,
+                    *pending,
+                    emit_int8=True,
+                )
+            else:
+                residual, x, post = self._ihc_pre(
+                    self.hc_attn_layer, self.input_layernorm, hidden_states, *pending
+                )
+        if attn_qargs is not None:
+            self.self_attn._prequantized_input = (x, attn_qargs)
         context = get_attn_tp_context()
         context.set_attn_inputs(
             AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
@@ -2007,16 +2340,48 @@ class HYV4FlashDecoderLayer(nn.Module):
                 apply_out_norm=not defer_norm,
             )
         finally:
+            self.self_attn._prequantized_input = None
             context.clear_attn_inputs()
-        residual, x, post = self._ihc_pre(
-            self.hc_mlp_layer,
-            self.post_attention_layernorm,
-            residual,
-            x,
-            post,
-            self.self_attn.out_norm if defer_norm else None,
+        _mlp_proj = (
+            getattr(getattr(self.mlp, "shared_experts", None), "gate_up_proj", None)
+            if hasattr(self.mlp, "shared_experts")
+            else getattr(self.mlp, "gate_up_proj", None)
         )
-        x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
+        _mlp_can_i8 = (
+            _fused_ihc_i8
+            and _mlp_proj is not None
+            and getattr(
+                getattr(_mlp_proj, "quant_method", None),
+                "supports_prequantized_input",
+                False,
+            )
+        )
+        mlp_qargs = None
+        if _mlp_can_i8:
+            residual, x, post, mlp_qargs = self._ihc_pre(
+                self.hc_mlp_layer,
+                self.post_attention_layernorm,
+                residual,
+                x,
+                post,
+                self.self_attn.out_norm if defer_norm else None,
+                emit_int8=True,
+            )
+        else:
+            residual, x, post = self._ihc_pre(
+                self.hc_mlp_layer,
+                self.post_attention_layernorm,
+                residual,
+                x,
+                post,
+                self.self_attn.out_norm if defer_norm else None,
+            )
+        x = self.mlp(
+            x,
+            forward_batch,
+            apply_out_norm=not defer_norm,
+            input_quant_args=mlp_qargs,
+        )
         return residual, (x, post, self.mlp.out_norm if defer_norm else None)
 
 

@@ -170,7 +170,11 @@ def local_greedy(hidden, weight):
             h_q = torch.empty((m, k), device=hidden.device, dtype=torch.int8)
             h_s = torch.empty((m,), device=hidden.device, dtype=torch.float32)
             _quant_rows_i8[(m,)](hidden, h_q, h_s, m, k, hidden.stride(0), 1024, num_warps=4)
-            bn, bk = 128, 256
+            # On gfx936 (64KB LDS), default (128, 256, stages=2) uses 73.7KB LDS > 64KB!
+            bn = int(os.getenv("SGLANG_HY4_DFLY_TOP1_BN", "128"))
+            bk = int(os.getenv("SGLANG_HY4_DFLY_TOP1_BK", "256"))
+            nw = int(os.getenv("SGLANG_HY4_DFLY_TOP1_WARPS", "8"))
+            ns = int(os.getenv("SGLANG_HY4_DFLY_TOP1_STAGES", "2"))
             nt = triton.cdiv(n, bn)
             partial_val = torch.empty((m, nt), device=hidden.device, dtype=torch.float32)
             partial_id = torch.empty((m, nt), device=hidden.device, dtype=torch.int32)
@@ -179,7 +183,7 @@ def local_greedy(hidden, weight):
             project_top1_i8[(nt,)](
                 h_q, h_s, w_q, w_s, partial_val, partial_id,
                 m, n, k, k, nt, bn, bk,
-                num_warps=8, num_stages=2,
+                num_warps=nw, num_stages=ns,
             )
             _top1_combine[(m,)](partial_val, partial_id, val, ids, nt, triton.next_power_of_2(nt))
             return val, ids
