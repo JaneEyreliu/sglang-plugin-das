@@ -155,10 +155,18 @@ def run_masked_moe_core(layer, dispatch):
         )
     del gateup
 
-    output = x.new_empty(
-        (num_experts, capacity, layer.w2_weight_scale.size(1)),
-        dtype=torch.bfloat16,
-    )
+    out_shape = (num_experts, capacity, layer.w2_weight_scale.size(1))
+    output = None
+    disp = getattr(layer, "dispatcher", None)
+    inner_disp = getattr(disp, "_deepep_dispatcher", None)
+    if inner_disp is None:
+        inners = getattr(disp, "_inners", None)
+        if inners:
+            inner_disp = getattr(inners[0], "_deepep_dispatcher", None)
+    if inner_disp is not None and hasattr(inner_disp, "get_ipc_combine_input_buffer"):
+        output = inner_disp.get_ipc_combine_input_buffer(out_shape)
+    if output is None:
+        output = x.new_empty(out_shape, dtype=torch.bfloat16)
     m_grouped_w4a8_gemm_nt_masked_hipc(
         quantized,
         (layer.w2_weight, layer.w2_weight_scale),

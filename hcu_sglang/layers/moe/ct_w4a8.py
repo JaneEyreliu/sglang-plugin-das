@@ -190,11 +190,13 @@ def forward_masked(self, dispatch_output):
     )
     if a2.shape[-1] != padded_size:
         a2 = F.pad(a2, (0, padded_size - a2.shape[-1]))
-    output = torch.empty(
-        (x.shape[0], x.shape[1], self.w2_weight_scale.shape[1]),
-        dtype=torch.bfloat16,
-        device=x.device,
+    out_shape = (x.shape[0], x.shape[1], self.w2_weight_scale.shape[1])
+    from hcu_sglang.layers.moe import deepep_current as D
+    output = D.get_ipc_combine_input_buffer(
+        getattr(self, "dispatcher", None), dispatch_output, out_shape
     )
+    if output is None:
+        output = torch.empty(out_shape, dtype=torch.bfloat16, device=x.device)
     grouped_gemm(
         a2,
         a2_scale,

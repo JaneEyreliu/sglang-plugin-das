@@ -505,7 +505,163 @@ def _get_ll_masked_hidden_copy_kernel():
     return _ll_masked_hidden_copy_kernel
 
 
+def _get_ll_masked_hidden_copy_single_pass_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _ll_masked_hidden_copy_sp_kernel(
+        src_ptr,
+        dst_ptr,
+        masked_m_ptr,
+        stride_se,
+        stride_sr,
+        stride_de,
+        stride_dr,
+        D_COPY: tl.constexpr,
+        D_OUT: tl.constexpr,
+        NUM_ROW_BLOCKS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        e = tl.program_id(0).to(tl.int64)
+        rb = tl.program_id(1)
+        m = tl.load(masked_m_ptr + e).to(tl.int32)
+        if rb >= m:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        load_mask = offs < D_COPY
+        store_mask = offs < D_OUT
+        row = rb
+        while row < m:
+            row64 = row.to(tl.int64)
+            src_row = src_ptr + e * stride_se + row64 * stride_sr
+            dst_row = dst_ptr + e * stride_de + row64 * stride_dr
+            val = tl.load(src_row + offs, mask=load_mask, other=0.0)
+            tl.store(dst_row + offs, val, mask=store_mask)
+            row += NUM_ROW_BLOCKS
+
+    return _ll_masked_hidden_copy_sp_kernel
+
+
+def _get_ll_pad_2d_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _ll_pad_2d_kernel(
+        src_ptr,
+        dst_ptr,
+        stride_sr,
+        stride_dr,
+        D_SRC: tl.constexpr,
+        D_DST: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        val = tl.load(src_ptr + row * stride_sr + offs, mask=offs < D_SRC, other=0.0)
+        tl.store(dst_ptr + row * stride_dr + offs, val, mask=offs < D_DST)
+
+    return _ll_pad_2d_kernel
+
+
+def _get_ll_slice_scale_2d_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _ll_slice_scale_2d_kernel(
+        src_ptr,
+        dst_ptr,
+        stride_sr,
+        stride_dr,
+        scale,
+        D_DST: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_SCALE: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D_DST
+        val = tl.load(src_ptr + row * stride_sr + offs, mask=mask, other=0.0)
+        if HAS_SCALE:
+            val = (val.to(tl.float32) * scale).to(dst_ptr.dtype.element_ty)
+        tl.store(dst_ptr + row * stride_dr + offs, val, mask=mask)
+
+    return _ll_slice_scale_2d_kernel
+
+
 _LL_MASKED_HIDDEN_COPY_KERNEL = None
+_LL_MASKED_HIDDEN_COPY_SP_KERNEL = None
+_LL_PAD_2D_KERNEL = None
+_LL_SLICE_SCALE_2D_KERNEL = None
+
+
+def _ll_pad_2d(x: torch.Tensor, dst_hidden: int) -> torch.Tensor:
+    global _LL_PAD_2D_KERNEL
+    if (
+        os.environ.get("SGLANG_HCU_DEEPEP_LL_FUSED_PAD_UNPAD", "1") != "0"
+        and x.is_cuda
+        and x.ndim == 2
+        and x.stride(1) == 1
+        and x.shape[0] > 0
+        and dst_hidden <= 4096
+    ):
+        import triton
+
+        if _LL_PAD_2D_KERNEL is None:
+            _LL_PAD_2D_KERNEL = _get_ll_pad_2d_kernel()
+        out = torch.empty((x.shape[0], dst_hidden), dtype=x.dtype, device=x.device)
+        block_d = triton.next_power_of_2(dst_hidden)
+        _LL_PAD_2D_KERNEL[(x.shape[0],)](
+            x,
+            out,
+            x.stride(0),
+            out.stride(0),
+            D_SRC=x.shape[1],
+            D_DST=dst_hidden,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out
+    return torch.nn.functional.pad(x, (0, dst_hidden - x.shape[-1]))
+
+
+def _ll_slice_scale_2d(
+    x: torch.Tensor, dst_hidden: int, scale: Optional[float] = None
+) -> torch.Tensor:
+    global _LL_SLICE_SCALE_2D_KERNEL
+    if (
+        os.environ.get("SGLANG_HCU_DEEPEP_LL_FUSED_PAD_UNPAD", "1") != "0"
+        and x.is_cuda
+        and x.ndim == 2
+        and x.stride(1) == 1
+        and x.shape[0] > 0
+        and dst_hidden <= 4096
+    ):
+        import triton
+
+        if _LL_SLICE_SCALE_2D_KERNEL is None:
+            _LL_SLICE_SCALE_2D_KERNEL = _get_ll_slice_scale_2d_kernel()
+        out = torch.empty((x.shape[0], dst_hidden), dtype=x.dtype, device=x.device)
+        block_d = triton.next_power_of_2(dst_hidden)
+        has_scale = scale is not None and scale != 1.0
+        _LL_SLICE_SCALE_2D_KERNEL[(x.shape[0],)](
+            x,
+            out,
+            x.stride(0),
+            out.stride(0),
+            float(scale) if has_scale else 1.0,
+            D_DST=dst_hidden,
+            BLOCK_D=block_d,
+            HAS_SCALE=has_scale,
+            num_warps=4,
+        )
+        return out
+    out = x[..., :dst_hidden].contiguous()
+    if scale is not None and scale != 1.0:
+        out = out * scale
+    return out
 
 
 def _ll_masked_hidden_resize(
@@ -513,7 +669,7 @@ def _ll_masked_hidden_resize(
     masked_m: Optional[torch.Tensor],
     dst_hidden: int,
 ) -> torch.Tensor:
-    global _LL_MASKED_HIDDEN_COPY_KERNEL
+    global _LL_MASKED_HIDDEN_COPY_KERNEL, _LL_MASKED_HIDDEN_COPY_SP_KERNEL
     if (
         masked_m is not None
         and x.is_cuda
@@ -523,11 +679,38 @@ def _ll_masked_hidden_resize(
         and masked_m.ndim == 1
         and masked_m.shape[0] == x.shape[0]
     ):
-        if _LL_MASKED_HIDDEN_COPY_KERNEL is None:
-            _LL_MASKED_HIDDEN_COPY_KERNEL = _get_ll_masked_hidden_copy_kernel()
         E, C, src_hidden = x.shape
         out = torch.empty((E, C, dst_hidden), dtype=x.dtype, device=x.device)
         d_copy = min(src_hidden, dst_hidden)
+        if (
+            os.environ.get("SGLANG_HCU_DEEPEP_LL_FUSED_PAD_UNPAD", "1") != "0"
+            and max(d_copy, dst_hidden) <= 2048
+        ):
+            import triton
+
+            if _LL_MASKED_HIDDEN_COPY_SP_KERNEL is None:
+                _LL_MASKED_HIDDEN_COPY_SP_KERNEL = _get_ll_masked_hidden_copy_single_pass_kernel()
+            block_d = triton.next_power_of_2(max(d_copy, dst_hidden))
+            rb_cfg = int(os.environ.get("SGLANG_HCU_LL_COPY_ROW_BLOCKS", "8"))
+            warps = int(os.environ.get("SGLANG_HCU_LL_COPY_WARPS", "8"))
+            num_row_blocks = min(rb_cfg, C) if C >= 1 else 1
+            _LL_MASKED_HIDDEN_COPY_SP_KERNEL[(E, num_row_blocks)](
+                x,
+                out,
+                masked_m,
+                x.stride(0),
+                x.stride(1),
+                out.stride(0),
+                out.stride(1),
+                D_COPY=d_copy,
+                D_OUT=dst_hidden,
+                NUM_ROW_BLOCKS=num_row_blocks,
+                BLOCK_D=block_d,
+                num_warps=warps,
+            )
+            return out
+        if _LL_MASKED_HIDDEN_COPY_KERNEL is None:
+            _LL_MASKED_HIDDEN_COPY_KERNEL = _get_ll_masked_hidden_copy_kernel()
         num_row_blocks = 16 if C >= 16 else max(C, 1)
         _LL_MASKED_HIDDEN_COPY_KERNEL[(E, num_row_blocks)](
             x,
@@ -1349,6 +1532,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self.quant_config = {}
         self._combine_input_ready_event = None
         self._combine_input_ready_event_pending = False
+        self._ipc_ll_buf = None
+        self._ipc_ll_active = False
 
     def set_quant_config(self, quant_config: dict) -> None:
         if _is_hcu and quant_config.get("hcu_slimquant_w4a8_masked_hipc", False):
@@ -1361,6 +1546,20 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         super().set_quant_config(quant_config)
         if _is_hcu and quant_config.get("hcu_w4a8_int8_dispatch", False):
             self.return_recv_hook = True
+            if (
+                os.environ.get("SGLANG_HCU_IPC_LL_ALL2ALL", "0") == "1"
+                and self._ipc_ll_buf is None
+                and (self.hidden_size % 8) == 0
+            ):
+                from hcu_sglang.layers.moe.hcu_ipc_ll import get_ipc_ll_buffer
+
+                self._ipc_ll_buf = get_ipc_ll_buffer(
+                    self.group,
+                    self.hidden_size,
+                    self.num_experts,
+                    self.num_max_dispatch_tokens_per_rank,
+                    self.router_topk,
+                )
         if (
             _is_hcu
             and quant_config.get("hcu_w4a8_deepep_ll_producer_event", False)
@@ -1369,6 +1568,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             self._combine_input_ready_event = self.device_module.Event()
 
     def record_combine_input_ready_event(self) -> None:
+        if self._ipc_ll_active:
+            return
         if self._combine_input_ready_event is None:
             raise RuntimeError(
                 "Combine-input ready events are only enabled for HCU DeepEP"
@@ -1380,16 +1581,56 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self._combine_input_ready_event.record(self.device_module.current_stream())
         self._combine_input_ready_event_pending = True
 
+    def get_ipc_combine_input_buffer(self, shape: tuple[int, ...]) -> Optional[torch.Tensor]:
+        buf = self._ipc_ll_buf
+        if buf is not None and self._ipc_ll_active and tuple(buf.combine_in_bf16.shape) == tuple(shape):
+            return buf.combine_in_bf16
+        return None
+
     def dispatch_a(
         self,
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
+        ipc_buf = self._ipc_ll_buf
+        if (
+            ipc_buf is not None
+            and self.overlap_args is None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[-1] == self.hidden_size
+            and hidden_states.shape[0] <= self.num_max_dispatch_tokens_per_rank
+        ):
+            self._ipc_ll_active = True
+            topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
+            if topk_ids.dtype != torch.int64:
+                topk_ids = topk_ids.to(torch.int64)
+            expected_m = (
+                hidden_states.shape[0] * ipc_buf.world_size * topk_ids.shape[1]
+                + self.num_experts
+            ) // self.num_experts
+            split_phase = (
+                getattr(self, "_hcu_between_dispatch_fn", None) is not None
+                and os.environ.get("SGLANG_HCU_IPC_LL_SPLIT_PHASE", "0") == "1"
+            )
+            if split_phase:
+                self._ipc_ll_split_pending = True
+                recv_x, recv_scales, recv_count = ipc_buf.dispatch_push(hidden_states, topk_ids)
+            else:
+                self._ipc_ll_split_pending = False
+                recv_x, recv_scales, recv_count = ipc_buf.dispatch(hidden_states, topk_ids)
+            return (
+                (recv_x, recv_scales),
+                topk_ids,
+                topk_weights,
+                recv_count,
+                expected_m,
+                None,
+                None,
+            )
+        self._ipc_ll_active = False
         padded_hidden = _ll_padded_hidden_size(self.hidden_size)
         if padded_hidden != self.hidden_size and hidden_states.shape[-1] == self.hidden_size:
-            hidden_states = torch.nn.functional.pad(
-                hidden_states, (0, padded_hidden - self.hidden_size)
-            )
+            hidden_states = _ll_pad_2d(hidden_states, padded_hidden)
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
@@ -1422,6 +1663,22 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         event,
         hook,
     ):
+        if self._ipc_ll_active:
+            if getattr(self, "_ipc_ll_split_pending", False):
+                self._ipc_ll_split_pending = False
+                self._ipc_ll_buf.dispatch_wait()
+            get_global_expert_distribution_recorder().on_deepep_dispatch_low_latency(
+                masked_m
+            )
+            recv_x, recv_scales = hidden_states
+            return DeepEPLLDispatchOutput(
+                recv_x,
+                recv_scales,
+                topk_ids,
+                topk_weights,
+                masked_m,
+                expected_m,
+            )
         hook() if self.return_recv_hook else event.current_stream_wait()
 
         get_global_expert_distribution_recorder().on_deepep_dispatch_low_latency(
@@ -1615,6 +1872,14 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ):
+        if self._ipc_ll_active and self._ipc_ll_buf is not None:
+            self._combine_input_ready_event_pending = False
+            post_scale = getattr(self, "_hcu_post_combine_scale", None)
+            scale_val = 1.0 if post_scale is None else float(post_scale)
+            out = self._ipc_ll_buf.combine(
+                hidden_states, topk_ids, topk_weights, post_scale=scale_val
+            )
+            return out, None, None
         padded_hidden = _ll_padded_hidden_size(self.hidden_size)
         if padded_hidden != self.hidden_size and hidden_states.shape[-1] == self.hidden_size:
             hidden_states = _ll_masked_hidden_resize(
@@ -1628,6 +1893,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         return hidden_states, event, hook
 
     def combine_b(self, hidden_states, event, hook):
+        if self._ipc_ll_active:
+            self._ipc_ll_active = False
+            return hidden_states
         overlap_args = self.overlap_args
         if overlap_args is not None:
             overlap_args.stream.wait_stream(self.device_module.current_stream())
@@ -1638,8 +1906,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             self.device_module.current_stream().wait_stream(overlap_args.stream)
 
         padded_hidden = _ll_padded_hidden_size(self.hidden_size)
+        post_scale = getattr(self, "_hcu_post_combine_scale", None)
         if padded_hidden != self.hidden_size and hidden_states.shape[-1] == padded_hidden:
-            hidden_states = hidden_states[..., : self.hidden_size].contiguous()
+            hidden_states = _ll_slice_scale_2d(
+                hidden_states, self.hidden_size, scale=post_scale
+            )
+        elif post_scale is not None and post_scale != 1.0:
+            hidden_states = hidden_states * post_scale
 
         return hidden_states
 
@@ -1800,6 +2073,10 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_output: TopKOutput,
     ) -> DispatchOutput:
         self.dispatch_a(hidden_states, topk_output)
+        _impl = self._get_impl()
+        _between_fn = getattr(_impl, "_hcu_between_dispatch_fn", None)
+        if _between_fn is not None and getattr(_impl, "_ipc_ll_split_pending", False):
+            _between_fn()
         if self._deepep_dispatch_hooks is not None:
             self._deepep_dispatch_hooks(self)
         ret = self.dispatch_b()
@@ -1940,6 +2217,25 @@ class DeepEPDispatcher(BaseDispatcher):
         if self._deepep_combine_hooks is None:
             self._deepep_combine_hooks = _DeepEPCombineHooks()
         return self._deepep_combine_hooks.register_hook(hook)
+
+
+def get_ipc_combine_input_buffer(dispatcher, dispatch_output, shape):
+    if dispatcher is None:
+        return None
+    inners = (
+        [dispatcher]
+        if isinstance(dispatcher, DeepEPDispatcher)
+        else getattr(dispatcher, "_inners", ())
+    )
+    for inner in inners:
+        if (
+            isinstance(inner, DeepEPDispatcher)
+            and getattr(inner, "_combine_input_dispatch_output", None) is dispatch_output
+        ):
+            impl = inner._get_impl()
+            if isinstance(impl, _DeepEPDispatcherImplLowLatency):
+                return impl.get_ipc_combine_input_buffer(shape)
+    return None
 
 
 def record_combine_input_ready_event(dispatcher, dispatch_output):
