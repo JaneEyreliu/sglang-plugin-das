@@ -90,6 +90,8 @@ def register_hooks():
     hyv4_dp.register_hooks()
     from . import prefill_lpm_fastpath
     prefill_lpm_fastpath.register_hooks()
+    from hcu_sglang.layers.quantization import hy4_decode_gemm
+    hy4_decode_gemm.register_hooks()
     from transformers import AutoConfig
     from .config import HYV4FlashConfig, HYV4FlashTextConfig
     try:

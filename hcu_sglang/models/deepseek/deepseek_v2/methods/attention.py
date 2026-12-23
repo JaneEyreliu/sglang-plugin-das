@@ -361,6 +361,10 @@ def prepare_qkv_latent(
         if pending is not None and pending[0] is hidden_states:
             input_quant_args = pending[1]
             self._pending_qkv_input_quant_args = None
+        else:
+            pre_quant = getattr(self, "_prequantized_input", None)
+            if pre_quant is not None and pre_quant[0] is hidden_states:
+                input_quant_args = pre_quant[1]
     if input_quant_args is not None:
         return self.fused_qkv_a_proj_with_mqa(
             hidden_states, input_quant_args=input_quant_args
@@ -425,14 +429,33 @@ def forward_absorb_prepare(
         and hidden_states.is_cuda
         and hidden_states.numel() > 0
     ):
-        from lightop.quant import per_token_quant_int8
+        pre_quant = getattr(self, "_prequantized_input", None)
+        self._prequantized_input = None
+        if pre_quant is not None and pre_quant[0] is hidden_states:
+            shared_quant_args = pre_quant[1]
+        else:
+            from lightop.quant import per_token_quant_int8
 
-        shared_quant_args = per_token_quant_int8(hidden_states)
+            shared_quant_args = per_token_quant_int8(hidden_states)
         attention_output_gate = self.linear_gate(
             hidden_states, input_quant_args=shared_quant_args
         )[0]
         self._pending_qkv_input_quant_args = (hidden_states, shared_quant_args)
     else:
+        pre_quant = getattr(self, "_prequantized_input", None)
+        self._prequantized_input = None
+        if (
+            pre_quant is not None
+            and pre_quant[0] is hidden_states
+            and self.q_lora_rank is not None
+            and self.has_fused_proj
+            and getattr(
+                self.fused_qkv_a_proj_with_mqa.quant_method,
+                "supports_prequantized_input",
+                False,
+            )
+        ):
+            self._pending_qkv_input_quant_args = pre_quant
         attention_output_gate = (
             self.prepare_attention_output_gate(hidden_states)
             if hasattr(self, "prepare_attention_output_gate")
@@ -674,6 +697,8 @@ def forward_absorb_prepare(
         born_q_backend = self._q8kv8_born_fp8_q_backend(
             forward_batch, llama_4_scaling
         )
+    _hy4_rope_done = False
+    _hy4_skip_transpose = False
     if q_replicate_active:
         # full-head absorb with the pre-gathered w_kc (q_nope already full-head)
         q_nope_out = (
@@ -755,9 +780,40 @@ def forward_absorb_prepare(
                     N1.torch.bfloat16,
                 )
         else:
-            q_nope_out = N1.torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+            from hcu_sglang.layers.quantization.hy4_decode_gemm import (
+                bmm_concat_enabled as _hy4_bmm_concat_enabled,
+                try_mla_bmm_kc as _hy4_try_mla_bmm_kc,
+            )
 
-        q_nope_out = q_nope_out.transpose(0, 1)
+            _hy4_q_all = None
+            if (
+                _hy4_bmm_concat_enabled()
+                and not kv_fusion
+                and self.rotary_emb is not None
+                and not self._fuse_rope_for_trtllm_mla(forward_batch)
+                and not self._q8kv8_qprep_overlap_pending
+                and born_q_backend is None
+                and self.dcp_size == 1
+                and not N1._SGLANG_EXPERIMENTAL_LORA_OPTI
+                and not N1.is_kv_b_lora_active(self)
+            ):
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+                _hy4_rope_done = True
+                _hy4_q_all = _hy4_try_mla_bmm_kc(q_nope, self.w_kc, q_pe=q_pe)
+            if _hy4_q_all is not None:
+                q_nope_out = _hy4_q_all
+                q_pe = None
+                _hy4_skip_transpose = True
+            else:
+                _hy4_q_nope = _hy4_try_mla_bmm_kc(q_nope, self.w_kc)
+                if _hy4_q_nope is not None:
+                    q_nope_out = _hy4_q_nope
+                    _hy4_skip_transpose = True
+                else:
+                    q_nope_out = N1.torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+
+        if not _hy4_skip_transpose:
+            q_nope_out = q_nope_out.transpose(0, 1)
         if N1._SGLANG_EXPERIMENTAL_LORA_OPTI:
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
                 kv_b_lora_q_apply,
@@ -778,6 +834,7 @@ def forward_absorb_prepare(
     fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
     if (
         not kv_fusion
+        and not _hy4_rope_done
         and self.rotary_emb is not None
         and not fuse_rope_for_trtllm_mla
         # Already applied at the q-prep/indexer overlap fork.
@@ -1105,13 +1162,19 @@ def forward_absorb_core(
             dtype=attn_output.dtype,
             device=attn_output.device,
         )
-        N1.torch.bmm(
-            attn_output.transpose(0, 1),
-            self.w_vc,
-            out=attn_bmm_output.view(
-                -1, self.num_local_heads, self.v_head_dim
-            ).transpose(0, 1),
+        from hcu_sglang.layers.quantization.hy4_decode_gemm import (
+            try_mla_bmm_vc as _hy4_try_mla_bmm_vc,
         )
+
+        _hy4_out_mhn = attn_bmm_output.view(
+            -1, self.num_local_heads, self.v_head_dim
+        )
+        if not _hy4_try_mla_bmm_vc(attn_output, self.w_vc, _hy4_out_mhn):
+            N1.torch.bmm(
+                attn_output.transpose(0, 1),
+                self.w_vc,
+                out=_hy4_out_mhn.transpose(0, 1),
+            )
     if N1._SGLANG_EXPERIMENTAL_LORA_OPTI:
         from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
             kv_b_lora_v_apply,
@@ -1124,11 +1187,49 @@ def forward_absorb_core(
         attn_bmm_output = N1.apply_kv_b_lora_v_correction(
             self, attn_output, attn_bmm_output
         )
+    _o_proj_quant_args = None
     if attention_output_gate is not None:
-        attn_bmm_output = N1._apply_attention_output_gate(
-            self, attn_bmm_output, attention_output_gate
+        _qm = getattr(self.o_proj, "quant_method", None)
+        _use_fused_sig_i8 = (
+            C._is_hcu
+            and os.getenv("SGLANG_HCU_FUSED_SIGMOID_MUL_INT8", "1") != "0"
+            and getattr(self, "_gate_backend", None) != "hpc"
+            and getattr(_qm, "supports_prequantized_input", False)
+            and type(_qm).__name__
+            in (
+                "SlimQuantW4A8Int8LinearMethod",
+                "SlimQuantW4A8LinearMethod",
+                "SlimQuantW4A8MarlinLinearMethod",
+                "CompressedTensorsW8A8Int8LinearMethod",
+                "W8A8Int8LinearMethod",
+            )
+            and attn_bmm_output.is_cuda
+            and attn_bmm_output.ndim == 2
+            and attn_bmm_output.dtype == N1.torch.bfloat16
+            and attn_bmm_output.is_contiguous()
+            and isinstance(attention_output_gate, N1.torch.Tensor)
+            and attention_output_gate.shape == attn_bmm_output.shape
+            and attention_output_gate.dtype == N1.torch.bfloat16
+            and attention_output_gate.is_contiguous()
+            and attn_bmm_output.shape[0] > 0
+            and (attn_bmm_output.shape[1] <= 8192 or attn_bmm_output.shape[0] >= 40)
         )
-    output, _ = self.o_proj(attn_bmm_output)
+        if _use_fused_sig_i8:
+            from hcu_sglang.layers.attention.sigmoid_mul_int8 import (
+                fuse_sigmoid_mul_int8_quant,
+            )
+
+            _o_proj_quant_args = fuse_sigmoid_mul_int8_quant(
+                attn_bmm_output, attention_output_gate
+            )
+        else:
+            attn_bmm_output = N1._apply_attention_output_gate(
+                self, attn_bmm_output, attention_output_gate
+            )
+    if _o_proj_quant_args is not None:
+        output, _ = self.o_proj(attn_bmm_output, input_quant_args=_o_proj_quant_args)
+    else:
+        output, _ = self.o_proj(attn_bmm_output)
 
     if self.next_skip_topk is None:
         return output

@@ -185,9 +185,19 @@ class HYV4FlashDFlyHiddenCorrection(nn.Module):
         )
 
     def forward(self, hidden, previous_embed):
-        combined = torch.cat(
-            (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
+        from hcu_sglang.layers.quantization.hy4_decode_gemm import try_dual_rms_cat
+
+        combined = try_dual_rms_cat(
+            hidden,
+            self.hidden_norm.weight,
+            previous_embed,
+            self.embed_norm.weight,
+            self.hidden_norm.variance_epsilon,
         )
+        if combined is None:
+            combined = torch.cat(
+                (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
+            )
         gate_up, _ = self.gate_up_proj(combined)
         delta, _ = self.down_proj(self.act(gate_up))
         return hidden + delta
@@ -415,7 +425,7 @@ class HYV4FlashDFly(nn.Module):
         from hcu_sglang.speculative_dfly.fused_top1 import local_greedy
 
         local_max, local_arg = local_greedy(hidden, weight)
-        local_ids = local_arg + shard.org_vocab_start_index
+        local_ids = local_arg + shard.org_vocab_start_index if shard.org_vocab_start_index else local_arg
         tp_group = getattr(head, "tp_group", get_parallel().tp_group)
         if tp_group is None or tp_group.world_size == 1:
             return local_ids

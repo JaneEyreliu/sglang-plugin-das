@@ -226,6 +226,13 @@ def blaslt_scaled_mm(
         n = b.shape[1]
         return _blaslt_scaled_mm_kme(a, b, scale_a, scale_b, m, n, k, out_dtype, bias)
 
+    if bias is None and out_dtype == torch.bfloat16 and a.dtype == torch.int8:
+        from .hy4_decode_gemm import try_scaled_mm
+
+        _hy4_out = try_scaled_mm(a, b, scale_a, scale_b)
+        if _hy4_out is not None:
+            return _hy4_out
+
     # Legacy contiguous [N, K]
     n = b.shape[0]
     _, out = quant_ops.hipblaslt_w8a8_gemm(
