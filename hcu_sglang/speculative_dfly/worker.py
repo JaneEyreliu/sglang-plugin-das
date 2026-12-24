@@ -86,14 +86,34 @@ class DFlyWorkerV2(BaseSpecWorker):
 
     def _bind_topk_capture(self) -> torch.Tensor:
         config = self.dfly_config
+        target = self.model_runner.model
+        model = getattr(target, "language_model", target).model
+
+        def geometry(attn):
+            return (
+                attn.layer_id,
+                attn.tp_q_head_num,
+                attn.tp_k_head_num,
+                attn.head_dim,
+                attn.v_head_dim,
+                attn.scaling,
+            )
+
+        for layer, target_id in zip(self.dfly.layers, config.target_kv_layers, strict=True):
+            draft = geometry(layer.self_attn.attn_mqa)
+            expected = geometry(model.layers[target_id].self_attn.attn_mqa)
+            if draft[0] != target_id or draft != expected:
+                raise ValueError(
+                    f"DFLY draft attention must alias target layer {target_id} "
+                    f"with the same MLA geometry: draft {draft}, target {expected}"
+                )
+
         capture = torch.full(
             (config.num_layers, self._max_rows, config.target_index_topk),
             -1,
             dtype=torch.int32,
             device=self.device,
         )
-        target = self.model_runner.model
-        model = getattr(target, "language_model", target).model
         for i, layer_id in enumerate(config.target_index_layers):
             indexer = model.layers[layer_id].self_attn.indexer
             if hasattr(indexer, "dfly_topk_capture"):

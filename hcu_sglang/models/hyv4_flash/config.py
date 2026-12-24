@@ -490,24 +490,37 @@ def parse_dfly_config(
     ):
         raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
     topk = get("target_index_topk", text_config.index_topk)
-    if topk != text_config.index_topk:
-        raise ValueError("DFly target_index_topk disagrees with the target")
-    kv_layers = tuple(get("target_kv_layers") or ())
-    index_layers = get("target_index_layer")
-    if type(index_layers) is int:
-        index_layers = [index_layers] * num_layers
-    index_layers = tuple(index_layers or ())
-    n = text_config.num_hidden_layers
-    for name, layers in (("kv", kv_layers), ("index", index_layers)):
-        if len(layers) != num_layers or any(
-            type(i) is not int or not 1 <= i < n for i in layers
+    if type(topk) is not int or topk <= 0 or topk != text_config.index_topk:
+        raise ValueError("DFly target_index_topk must match the target's positive integer index_topk")
+    formal = getattr(text_config, "_dfly_formal", False)
+    first = 1 if formal else 0
+
+    def target_layers(name):
+        layers = get(name)
+        if name == "target_index_layer" and type(layers) is int:
+            layers = [layers] * num_layers
+        if (
+            not isinstance(layers, (list, tuple))
+            or len(layers) != num_layers
+            or any(type(i) is not int or not first <= i < text_config.num_hidden_layers for i in layers)
         ):
-            raise ValueError(f"DFly needs one target {name} layer per draft layer")
+            raise ValueError(f"DFly needs one valid dfly_{name} entry per draft layer")
         if any(text_config.layer_types[i] != SPARSE_ATTENTION for i in layers):
             raise ValueError("DFly target layers must be sparse attention layers")
-    if len(set(kv_layers)) != num_layers or len(set(index_layers)) != num_layers:
-        raise ValueError("DFly requires distinct target KV and index layers")
-    if not 2 <= block_size <= 17:
+        if len(set(layers)) != num_layers:
+            raise ValueError("DFly requires distinct target KV and index layers")
+        return tuple(layers)
+
+    kv_layers = target_layers("target_kv_layers")
+    index_layers = target_layers("target_index_layer")
+    if formal:
+        shared = [i for i in index_layers if text_config.indexer_types[i] != "full"]
+        if shared:
+            raise ValueError(
+                "HY4 DFly dfly_target_index_layer requires full indexers; "
+                f"layers {shared} reuse a previous layer's top-k"
+            )
+    if type(block_size) is not int or not 2 <= block_size <= 17:
         raise ValueError("DFly requires a draft block of 2..17 tokens")
     return HYV4FlashDFlyConfig(
         num_layers=num_layers,

@@ -6109,3 +6109,12 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 本次检查包括 `python3 ci/l0_gate.py`、CP/DP 配置及图状态恢复等 7 项定向测试。WSL CPU 环境运行 `test_hy*` 时，原基线 130 项中 33 项报错、30 项跳过，整合后 141 项中 36 项报错、30 项跳过。原报错项仍在，新增 3 项涉及 Triton、SGLang 和 orjson 导入，需在配套环境复核。
 
 在部署容器的独立临时目录使用本次整合源码和配套 adapter 复核，`tests/test_hy4_flash_dfly_hisparse.py` 的 10 项单测全部通过。未重跑模型冒烟、精度、六档压测或真实多卡 Graph。此前长上下文压测存在 KV 传输失败和空输出被计入完成数的问题，不能据此确认性能或容量收益。此次不包含 Mooncake 失败恢复、压测统计修复或 SWA 常驻优化。
+
+## 2026-12-24 HY4 与 HY4-Flash 的 DFLY 层映射检查
+
+从 [SGLang #51672](https://github.com/sgl-project/sglang/commit/6328505dbad419e2be5fddcce0c272e39321dc10) 选取配置解析和 MLA 层绑定检查，沿用 0.5.22 的插件 worker、FP8 KV、HiSparse 和 P/D seed 路径。无需新增启动参数。
+
+- 解析配置时分别检查 KV 层和索引层。正式版的索引来源必须为生成 Top-K 的 full 层，KV 仍可来自使用共享索引的层。Flash 允许第 0 层作为来源，前提是该层为稀疏注意力层。当前两个模型仍要求各自的索引层不重复。
+- 绑定 Top-K 捕获缓冲区前，逐层比对草稿和目标的 MLA 层号、Q/K 头数、头维度、V 维度及缩放值。遇到不一致时在初始化阶段报错。未引入社区正式版仅允许 BF16 KV 的限制。
+- 运行 `python3 -m pytest -q tests/test_hyv4_dfly_layers.py`。相同的 12 项 CPU 测试在基线 `b64e0d8` 上 8 项失败，移植后全部通过。使用正式版 W4A8 配置和 0.5.22 RadixAttention 构造函数检查本地头数对应 attention TP1、TP8 的元数据，5 层映射均匹配社区结果。将末层编号从 77 改成 76 时均被拒绝。
+- 扩展 CPU 回归移植前 46 项通过，移植后 58 项通过。两次均有 11 项跳过、8 项失败，失败项涉及 3 项缺少 SGLang 运行时和 5 项旧测试夹具。未执行 HCU 实机、模型精度或吞吐测试。
