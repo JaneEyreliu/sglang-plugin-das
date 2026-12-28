@@ -6118,3 +6118,9 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 - 绑定 Top-K 捕获缓冲区前，逐层比对草稿和目标的 MLA 层号、Q/K 头数、头维度、V 维度及缩放值。遇到不一致时在初始化阶段报错。未引入社区正式版仅允许 BF16 KV 的限制。
 - 运行 `python3 -m pytest -q tests/test_hyv4_dfly_layers.py`。相同的 12 项 CPU 测试在基线 `b64e0d8` 上 8 项失败，移植后全部通过。使用正式版 W4A8 配置和 0.5.22 RadixAttention 构造函数检查本地头数对应 attention TP1、TP8 的元数据，5 层映射均匹配社区结果。将末层编号从 77 改成 76 时均被拒绝。
 - 扩展 CPU 回归移植前 46 项通过，移植后 58 项通过。两次均有 11 项跳过、8 项失败，失败项涉及 3 项缺少 SGLang 运行时和 5 项旧测试夹具。未执行 HCU 实机、模型精度或吞吐测试。
+
+## 2026-12-28 HY4 与 HY4-Flash 的 DFLY 草稿配置校验
+
+从 [HYGON-AI/sglang-plugin-das #438](https://github.com/HYGON-AI/sglang-plugin-das/commit/215b1db03b0a73a2d86260a6a800918ee8e1a4f9) 选取配置校验逻辑。两个模型共用的解析器在构造草稿层前检查声明的 FFN 和隐藏校正中间维度，避免零宽度被当作默认宽度。显式融合方式优先，缺省时读取旧字段 `dfly_use_mtp_fuse012`。当前实现仅支持 slot0 和隐藏校正，遇到 fuse012 或 logits 校正会在初始化时给出错误。未改动执行内核和权重加载逻辑。
+
+在 CPU 上运行 `python3 -m pytest -q tests/test_hyv4_dfly_layers.py`。使用相同用例，基线 b59197e 有 3 项失败、13 项通过，修复后 16 项全部通过。三份正式版配置的解析结果与基线一致。扩展回归仍有基线已有的 6 项失败，其中 5 项缺少 SGLang 运行时，1 项测试夹具的 draft_rows 为空，另有 12 项跳过。未执行 HCU 实机、精度或性能验证。

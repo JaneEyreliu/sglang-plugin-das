@@ -473,8 +473,20 @@ def parse_dfly_config(
     num_layers = get("num_hidden_layers")
     if type(num_layers) is not int or num_layers < 1:
         raise ValueError("DFly requires a positive dfly_num_hidden_layers")
-    if get("mtp_fusion", "slot0") != "slot0":
+    use_fuse012 = get("use_mtp_fuse012")
+    if use_fuse012 is not None and type(use_fuse012) is not bool:
+        raise ValueError("dfly_use_mtp_fuse012 must be a boolean")
+    fusion = get("mtp_fusion")
+    if fusion is None:
+        fusion = "fuse012" if use_fuse012 else "slot0"
+    if fusion != "slot0":
         raise ValueError("DFly requires slot0 fusion")
+    if get("enable_logit_correction", False) is not False:
+        raise ValueError("DFly requires dfly_enable_logit_correction=False")
+    for name in ("intermediate_size", "hidden_correction_intermediate_size"):
+        size = get(name)
+        if size is not None and (type(size) is not int or size < 1):
+            raise ValueError(f"dfly_{name} must be a positive integer")
     if get("enable_hidden_correction", True) is not True:
         raise ValueError("DFly requires the hidden correction")
     if get("enable_ihc", False) or get("mlp_type", "dense") != "dense":

@@ -31,6 +31,44 @@ def parse(*, formal=True, width=7, **changes):
 
 
 class LayerConfigTests(unittest.TestCase):
+    def test_draft_widths_require_positive_integers(self):
+        for formal in (True, False):
+            for name in ("dfly_intermediate_size", "dfly_hidden_correction_intermediate_size"):
+                for value in (0, -1, True, False, 1.5, "8"):
+                    with self.subTest(formal=formal, name=name, value=value):
+                        with self.assertRaisesRegex(ValueError, name):
+                            parse(formal=formal, **{name: value})
+
+    def test_unsupported_logit_correction(self):
+        for formal in (True, False):
+            for value in (True, 0, "false", None):
+                with self.subTest(formal=formal, value=value):
+                    with self.assertRaisesRegex(ValueError, "dfly_enable_logit_correction"):
+                        parse(formal=formal, dfly_enable_logit_correction=value)
+
+    def test_legacy_fusion_flag(self):
+        for formal in (True, False):
+            for value in (True, 0, "false"):
+                with self.subTest(formal=formal, value=value):
+                    with self.assertRaisesRegex(ValueError, "slot0|dfly_use_mtp_fuse012"):
+                        parse(formal=formal, dfly_use_mtp_fuse012=value)
+
+    def test_supported_draft_options_preserve_layer_mapping(self):
+        for formal in (True, False):
+            for width in (None, 256):
+                with self.subTest(formal=formal, width=width):
+                    self.assertEqual(
+                        parse(
+                            formal=formal,
+                            dfly_intermediate_size=width,
+                            dfly_hidden_correction_intermediate_size=width,
+                            dfly_enable_logit_correction=False,
+                            dfly_use_mtp_fuse012=True,
+                            dfly_mtp_fusion="slot0",
+                        ),
+                        parse(formal=formal),
+                    )
+
     def test_kv_and_index_producers_can_differ(self):
         cfg = parse()
         self.assertEqual(cfg.target_kv_layers, (2, 3))
