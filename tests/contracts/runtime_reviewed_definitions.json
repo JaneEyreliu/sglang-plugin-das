@@ -1,0 +1,532 @@
+{
+  "schema_version": 1,
+  "source_head": "15c7204b7a3b6edaa222cff80018d8e5f2b2ad0e",
+  "semantics": "Every changed Source definition was AST-equal to the identified owned definition at source_head. Owned AST tracks the current implementation; a definition that carries owned_ast_sha256 moved on through its documented adaptation. Module globals and runtime behavior remain separate scopes.",
+  "files": [
+    {
+      "source": "python/sglang/srt/layers/attention/debug_flash_mla_adapter.py",
+      "owned": "hcu_sglang/layers/attention/debug_flash_mla_adapter.py",
+      "callers": [
+        "hcu_sglang/__init__.py"
+      ],
+      "definitions": [
+        {
+          "source": "_unpack_nope_fp8_rope_bf16_parts",
+          "owned": "_unpack_nope_fp8_rope_bf16_parts",
+          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc",
+          "owned_ast_sha256": "6a48183ef93d24152d96846cd21f8782eb1cfbc77c825fb77f4469303416775a",
+          "adaptation": "PR #299 (3bdbf7a9) added BF16 FlashMLA cache shape checks and direct NoPE/RoPE slicing before the packed FP8 path."
+        },
+        {
+          "source": "_accumulate_cache_tiles",
+          "owned": "_accumulate_cache_tiles",
+          "ast_sha256": "7e97432b59d3ccffb36c893856bb7872b5658c9fc4e47dcf2727fd39e6cbf90d"
+        },
+        {
+          "source": "torch_native_flash_mla_with_kvcache",
+          "owned": "torch_native_flash_mla_with_kvcache",
+          "ast_sha256": "a747e41d78b4e855c415499ce579f69e798f701d34da979337a03b2cf6ee59c9"
+        },
+        {
+          "source": "flash_mla_with_kvcache_entrypoint",
+          "owned": "flash_mla_with_kvcache_entrypoint",
+          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102"
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/attention/dsa/dsa_indexer.py",
+      "owned": "hcu_sglang/layers/attention/current_dsa/indexer.py",
+      "callers": [
+        "hcu_sglang/layers/attention/current_dsa/__init__.py"
+      ],
+      "definitions": [
+        {
+          "source": "_hcu_paged_mqa_logits",
+          "owned": "_hcu_paged_mqa_logits",
+          "ast_sha256": "7e03186f30db8a7c9630f5430ccfab6c5d09f8751477062398fa3699232e5994"
+        },
+        {
+          "source": "_hcu_mqa_logits",
+          "owned": "_hcu_mqa_logits",
+          "ast_sha256": "9a7ea82db4cfebc04859374a247d3c2ce59dc1211df2eff342cf8e8c1f366dec",
+          "owned_ast_sha256": "3c7e82c912121c900d1b8283810d9cdbab532da015728f8223cc17fb0c6a60a6",
+          "adaptation": "Owned definition moved on from source_head through GLM MQA prefill request grouping (PR #41, 610d9f4). GLM-5.3 ragged LightOp MQA uses a two-dimensional key for the beta ABI. GLM Loop slices keys and matching scales to the last visible 128-key tile."
+        },
+        {
+          "source": "Indexer",
+          "owned": "Indexer",
+          "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
+          "owned_ast_sha256": "f7cea9976a439f4ad3ff4dc2970eb2c7c1815501672334facab6b00f8232f4f2",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). GLM Loop uses three-axis rotary positions and the full sub-pool for index keys. GLM Loop routes ragged G128 rows through TopK-2048 V3 with graph-private workspace and attention TP row splitting. Eager GLM Loop chunks ragged MQA by the logits budget and keeps keys local to each request group. Optional FP32 indexer gate projection and scale fusion."
+        },
+        {
+          "source": "Indexer.__init__",
+          "owned": "Indexer.__init__",
+          "ast_sha256": "644a9a4ee7a41b4ceb2ec2f719d390e65c0860f92571761c5408eb2e8569be3e",
+          "owned_ast_sha256": "882f402570b9780ee86f7897b22e7dff37894a910bab038d8894e1b94b78b77a",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. GLM Loop applies three-axis RoPE outside the single-position fused writer. GLM Loop routes ragged G128 rows through TopK-2048 V3 with graph-private workspace and attention TP row splitting. Share the GLM Loop model check with the optional decode gate projection."
+        },
+        {
+          "source": "Indexer._use_hcu_bf16_index_cache",
+          "owned": "Indexer._use_hcu_bf16_index_cache",
+          "ast_sha256": "38a7801975e583ddf0226c8793afe4cbb1b9cfc6b56baa96166997c05391a1b6"
+        },
+        {
+          "source": "Indexer._use_hcu_int8_index_cache",
+          "owned": "Indexer._use_hcu_int8_index_cache",
+          "ast_sha256": "91cd814743a31a1ef3ef02c480456510321278d414a7a8f2f57a4e84d9358a5e"
+        },
+        {
+          "source": "Indexer._use_hcu_bf16_indexer_compute",
+          "owned": "Indexer._use_hcu_bf16_indexer_compute",
+          "ast_sha256": "0b6accf6b05819abacadb7a757b663a6719482ed97abbca55ba5d515fd979abd"
+        },
+        {
+          "source": "Indexer._get_gate_input_tensor",
+          "owned": "Indexer._get_gate_input_tensor",
+          "ast_sha256": "3197e2a87df61a1dd61a979ba8da2609497cf07b5813f2332835e467ee8713cd"
+        },
+        {
+          "source": "Indexer._get_bf16_logits_head_gate",
+          "owned": "Indexer._get_bf16_logits_head_gate",
+          "ast_sha256": "c71431ec2413cdb9385475d800cee580d4e16e33354c1fb8e8c0fa82077040dd"
+        },
+        {
+          "source": "Indexer._hcu_fused_qk_quant_and_store",
+          "owned": "Indexer._hcu_fused_qk_quant_and_store",
+          "ast_sha256": "0614043cedf1db3a1189ec463d0c2b5dc3b8e746a10ce0dffd84f62b0cacba22",
+          "owned_ast_sha256": "dd89b8864e4f1a4543a9ba404a73cb9816933579242abf3e2585daa19641083d",
+          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+        },
+        {
+          "source": "Indexer._weights_proj_bf16_in_fp32_out",
+          "owned": "Indexer._weights_proj_bf16_in_fp32_out",
+          "ast_sha256": "287822153f6faff640c9c9eaac7920e05006eac62f004810c8e07858e6787220",
+          "owned_ast_sha256": "eef0080629d497ae5323b75e4d4b3d8c56cb44e37a2e25d759685c2d468475cc",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80)."
+        },
+        {
+          "source": "Indexer._get_logits_head_gate",
+          "owned": "Indexer._get_logits_head_gate",
+          "ast_sha256": "d31b4d852f05e2a00d4063db3f5596cfac80dc1cfc30ba8a59289a6add164cc3"
+        },
+        {
+          "source": "Indexer._gfx950_fused_decode",
+          "owned": "Indexer._gfx950_fused_decode",
+          "ast_sha256": "a1c17354dd17911f0ef77caeedd0e22e951a6fcded5ef5c058bc31957a61fba7",
+          "owned_ast_sha256": "60b9822f56f93aa26e2aaa48ed992c4dfc117f94fe955ff8db9edb6cea2e4ec3",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+        },
+        {
+          "source": "Indexer._should_skip_logits_computation",
+          "owned": "Indexer._should_skip_logits_computation",
+          "ast_sha256": "12cafb45dba6c5bad63d21d313a7d4632a7900e8725750675f75e36ab514f5f1"
+        },
+        {
+          "source": "Indexer._get_q_k_bf16",
+          "owned": "Indexer._get_q_k_bf16",
+          "ast_sha256": "a087d3e4dff6da4cc6283feb36c13cb8d779947212a6c81a51fb39ba4cdd3a42",
+          "owned_ast_sha256": "1177c2b96d21466356924285cb559b9f180f0f5bc75c5ba28c22728df8d4a8f9",
+          "adaptation": "GLM Loop applies three-axis RoPE outside the single-position fused writer."
+        },
+        {
+          "source": "Indexer._get_hcu_paged_index_k_cache",
+          "owned": "Indexer._get_hcu_paged_index_k_cache",
+          "ast_sha256": "68e81d3d8788de067740c7a5e87bf8f9f1d151fe9f8c6d66de9c015affb47bce",
+          "owned_ast_sha256": "e891bb885b8d88f6fe41a0f77c66dbdf4c5f4588a24be66b67dd2d4681f77745",
+          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f)."
+        },
+        {
+          "source": "Indexer._get_hcu_int8_paged_index_k_cache",
+          "owned": "Indexer._get_hcu_int8_paged_index_k_cache",
+          "ast_sha256": "784cc8dbe3791070b871a81eb147cc2cfb18d3408ac2bd7d60d5d1e222a6b2c1"
+        },
+        {
+          "source": "Indexer._prepare_hcu_int8_paged_query",
+          "owned": "Indexer._prepare_hcu_int8_paged_query",
+          "ast_sha256": "f1c28c32ffd2fb1349592aba9b5064bcd62f99c6ad17bd435b931b78b0c7130e"
+        },
+        {
+          "source": "Indexer._get_topk_paged",
+          "owned": "Indexer._get_topk_paged",
+          "ast_sha256": "a0d60ace7b6e95f9ba88303226a2d89fb85a3b73a0fa88704da955357b8bc8fd",
+          "owned_ast_sha256": "ee48fee8c8d9ba7bb2f815140567edeca0ee8a57daf0b70c4d27672c30aa68cf",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() GLM Loop maps hybrid index keys to the full sub-pool and its local layer ID. GLM Loop routes ragged G128 rows through TopK-2048 V3 with graph-private workspace and attention TP row splitting. GLM Loop slices row-expanded page tables and padding with the query windows."
+        },
+        {
+          "source": "Indexer._get_mqa_logits_budget_bytes",
+          "owned": "Indexer._get_mqa_logits_budget_bytes",
+          "ast_sha256": "df5b264eb820b75c5e47a7745f316f9531fa4c41feaec1ab4f738ebaad18b54f",
+          "owned_ast_sha256": "2ed3d239a4e877a8fec441694c67dfcdec1ba92a29161bc8a24d940b257e79e8",
+          "adaptation": "Use static memory budgets during stream capture."
+        },
+        {
+          "source": "Indexer._legacy_mqa_logits_chunk_decision",
+          "owned": "Indexer._legacy_mqa_logits_chunk_decision",
+          "ast_sha256": "a87f3a942cd702848ab7f21110dd52a380497a1993f60766ad83c50bd4d199c4",
+          "owned_ast_sha256": "91374ad31a96177c647dfa6f17649463e61ecb48c3ee2f61f2876b9dc23d7d8e",
+          "adaptation": "Respect the configured byte limit without querying free memory in capture."
+        },
+        {
+          "source": "Indexer._get_topk_ragged",
+          "owned": "Indexer._get_topk_ragged",
+          "ast_sha256": "aea1771201ff36b73b48af7aeedf4f51d76420b99f9edb5093fa8f73c055c0be",
+          "owned_ast_sha256": "d9253a22565c576f0e8cdf0c23cbaf6b5cb4418f53aa992a7c3685f8675d599b",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). GLM Loop maps hybrid index keys to the full sub-pool and its local layer ID. GLM Loop routes ragged G128 rows through TopK-2048 V3 with graph-private workspace and attention TP row splitting. Eager GLM Loop uses the positive logits budget per request group with clean logits and no window visibility readback. Capture and nonpositive budgets retain bounded windows."
+        },
+        {
+          "source": "Indexer._forward_cuda_k_only",
+          "owned": "Indexer._forward_cuda_k_only",
+          "ast_sha256": "2dd964b89e8b08d5a10081b016e7e01b8f463c2eaa08caf545640fb0278b7b81"
+        },
+        {
+          "source": "Indexer._get_topk_ragged_with_cp",
+          "owned": "Indexer._get_topk_ragged_with_cp",
+          "ast_sha256": "a22d63bc4ec6e6a447e0e2557d0caba4dd70c020231d5af40dc8a49fbf553d14",
+          "owned_ast_sha256": "6fe99d9e1fc2d3577ac1ea60ef2747707aae6d6064a55fb30b3a3c20e351c18c",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). GLM Loop maps hybrid index keys to the full sub-pool and its local layer ID."
+        },
+        {
+          "source": "Indexer._store_index_k_cache",
+          "owned": "Indexer._store_index_k_cache",
+          "ast_sha256": "768fde063fb37d6734225b9d755171a8ec8e510ee2bc9f1d5ee6a5f8004a5bd2",
+          "owned_ast_sha256": "c5e47756571bc3c7987f503bfbb1f4e852f4a94e1918e5875630da2466ef7015",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). GLM Loop maps hybrid index keys to the full sub-pool and its local layer ID."
+        },
+        {
+          "source": "Indexer.forward_cuda",
+          "owned": "Indexer.forward_cuda",
+          "ast_sha256": "30a1353e732d9eae62a8259dbb899adb207fa714edd4cb8333a335c2190ba38a",
+          "owned_ast_sha256": "10dd7aca2ed99c317691f71ef5cef510a3e21b00ee1fbeb74f5f98c2c2c08b7c",
+          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. GLM Loop maps hybrid index keys to the full sub-pool and its local layer ID. Optional FP32 indexer gate projection and scale fusion."
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/attention/dsa/dsa_indexer.py",
+      "owned": "hcu_sglang/layers/attention/current_dsa/rotation.py",
+      "callers": [
+        "hcu_sglang/layers/attention/current_dsa/indexer.py",
+        "hcu_sglang/layers/attention/current_dsa/__init__.py"
+      ],
+      "definitions": [
+        {
+          "source": "rotate_activation",
+          "owned": "rotate_activation",
+          "ast_sha256": "4437a5fdda923da38d99e46db32d905d9528c9bd784079a1e1b343f346456685"
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/attention/dsv4/compressor.py",
+      "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/compressor.py",
+      "callers": [
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/indexer.py",
+        "hcu_sglang/models/deepseek/current_v4/hcu_backend/compressor_v2.py"
+      ],
+      "definitions": [
+        {
+          "source": "CompressorBackendMixin",
+          "owned": "CompressorBackendMixin",
+          "ast_sha256": "62c27c495ea4d7345ce5a7474759b504f00f4c1f722452d4821879e9ffcf2a76",
+          "owned_ast_sha256": "ce79c7e2fc42a5d13a89e52c2a223d11a49d4950f2303d4830df80a3c7124692",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+        },
+        {
+          "source": "CompressorBackendMixin.forward_compress",
+          "owned": "CompressorBackendMixin.forward_compress",
+          "ast_sha256": "c7e3375b9e3908820d729c9405becc5e4d6284c8c8f0e9b48d0c2e072c44d409",
+          "owned_ast_sha256": "e4263ffc8a2b89250ec9158d02929a4cce9e1901c265a2f3dcf7802934b760b3",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+        },
+        {
+          "source": "CompressorBackendMixin.forward_core_compressor",
+          "owned": "CompressorBackendMixin.forward_core_compressor",
+          "ast_sha256": "c496ae08890fcf959dc696580a9bf9307ba46c9c4956fbcb325f396f2e9fc141"
+        },
+        {
+          "source": "CompressorBackendMixin.forward_indexer_compressor",
+          "owned": "CompressorBackendMixin.forward_indexer_compressor",
+          "ast_sha256": "4ce6fac4531056fae3cdeed3816bcc4cfb9c46aba462e5ff6eb6fb3d9f0a0ee7"
+        },
+        {
+          "source": "_rlc_prefix_aligned",
+          "owned": "_rlc_prefix_aligned",
+          "ast_sha256": "c2173facd3694c5741e652e18ca6b399858001b3ecde5b4decffda9ef7583edd"
+        },
+        {
+          "source": "_get_rlc_bundle",
+          "owned": "_get_rlc_bundle",
+          "ast_sha256": "f23575ba132bec61841458886b42957e664b3d64fe213debfa087c61f4cc2dea"
+        },
+        {
+          "source": "_rlc_write_state",
+          "owned": "_rlc_write_state",
+          "ast_sha256": "41bdc2ac1ddf7682c7244631b25870ebc42b7ba108ee9cd8db6367c318ed52ab"
+        },
+        {
+          "source": "Compressor",
+          "owned": "Compressor",
+          "ast_sha256": "89b37770efa72f7bea052f182fe5c47b8beeafb0a31008415b10b7cf19766676"
+        },
+        {
+          "source": "Compressor.store_rlc_output",
+          "owned": "Compressor.store_rlc_output",
+          "ast_sha256": "e4fbddfd296c50aaef736836faf260f884c862aa5858ab62d1663e61459997be"
+        },
+        {
+          "source": "Compressor._forward_rlc",
+          "owned": "Compressor._forward_rlc",
+          "ast_sha256": "c739f32008f28f7af0bf768d8391c60ff39f14ef2671d7ec35461d47eca5a8b7"
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py",
+      "owned": "hcu_sglang/layers/attention/fla/gdn_verify_source.py",
+      "callers": [
+        "hcu_sglang/layers/attention/fla/linear_attention.py"
+      ],
+      "definitions": [
+        {
+          "source": "TritonGDNKernel.target_verify",
+          "owned": "target_verify",
+          "ast_sha256": "8bf2cd828ae2373d268d75bd4f3a6c9eabc89e0e4c37d970af8243d9d784a151",
+          "owned_ast_sha256": "e07fadbd0f4243b5af2335abcec33c8080a8ee56fc3d65f5f2a1b993d50a2467",
+          "adaptation": "Owned definition moved on from source_head through Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c)."
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/quantization/kv_cache.py",
+      "owned": "hcu_sglang/layers/quantization/kv_cache.py",
+      "callers": [
+        "hcu_sglang/layers/quantization/__init__.py"
+      ],
+      "definitions": [
+        {
+          "source": "BaseKVCacheMethod.process_weights_after_loading",
+          "owned": "process_weights_after_loading",
+          "ast_sha256": "4dcfe2be386a740f55616782424007fc16ace0eb3f0ddc938d801e1f9568c89e",
+          "source_ast_sha256": "4dcfe2be386a740f55616782424007fc16ace0eb3f0ddc938d801e1f9568c89e",
+          "normalization": "none"
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/quantization/auto_round.py",
+      "owned": "hcu_sglang/layers/quantization/auto_round.py",
+      "callers": [
+        "hcu_sglang/layers/quantization/__init__.py"
+      ],
+      "definitions": [
+        {
+          "source": "AutoRoundConfig.get_layer_config",
+          "owned": "get_layer_config",
+          "ast_sha256": "4427b301205b062735ecd9482f6ae90fbe5a30b18567e66bf0f9eb6a67ba5f0c",
+          "source_ast_sha256": "4427b301205b062735ecd9482f6ae90fbe5a30b18567e66bf0f9eb6a67ba5f0c",
+          "normalization": "none"
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/layers/quantization/moe_wna16.py",
+      "owned": "hcu_sglang/layers/quantization/moe_wna16.py",
+      "callers": [
+        "hcu_sglang/layers/quantization/__init__.py"
+      ],
+      "definitions": [
+        {
+          "source": "MoeWNA16Config.__init__",
+          "owned": "moe_wna16_init",
+          "ast_sha256": "f45a6bbd76ff770e2a524e24efdcda5dd2653e6ee210030083c965044c8f80b0",
+          "source_ast_sha256": "0984d5dea87de01a77e70d337c5f6ec0e9b9682afb0236da8d7200e9bb593e72",
+          "normalization": "function_rename_and_explicit_super_receiver"
+        }
+      ]
+    },
+    {
+      "source": "python/sglang/srt/mem_cache/layer_split.py",
+      "owned": "hcu_sglang/mem_cache/dsa_cache_layer_split.py",
+      "callers": [
+        "hcu_sglang/dsa_utils.py",
+        "hcu_sglang/layers/communicator_glm5_next_cp.py"
+      ],
+      "definitions": [
+        {
+          "source": "MainKVPagePlan",
+          "owned": "MainKVPagePlan",
+          "ast_sha256": "26e811f1f0256d3fa8eb63304792740b0603339921906babebe2c93cceddd404"
+        },
+        {
+          "source": "_build_unique_physical_pages",
+          "owned": "_build_unique_physical_pages",
+          "ast_sha256": "bb8edf13c171d1625bedb1ce81dce6bafe1f240c80b11794b4d28f1ccba63c1c"
+        },
+        {
+          "source": "build_main_kv_page_plan",
+          "owned": "build_main_kv_page_plan",
+          "ast_sha256": "3b3cb0f5d6cf201937ae2262c7566f99dc8e0a5f6691e13b0b2c2b65859b67d6"
+        }
+      ]
+    }
+  ],
+  "owned_only_ast_sha256": {
+    "hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py": {
+      "forward_deepep": "d7abccb82e1c339cfef102121d761c71a4809c76048ea585865b328d9aa17c80"
+    },
+    "hcu_sglang/layers/moe/deepep_fp8.py": {
+      "_use_hcu_legacy_channel_fp8_deepep": "dcc3d2386013dab8ea4b4e778047e96e287f8bba6e3c1d2c93b9dbce4fea9b35",
+      "_configure_glm_loop_fp8_ep": "afa6626f41d2ff980df1c67b2098f2c34e5047f5427c7541b1a74ac16cba39cd",
+      "around_ep_init": "de44f711ba77313771b54532a5ee0972f448ce5bcdaab229399232f1525728d6",
+      "around_run_moe_core": "21439b20d18d1ab57074115e52a42ab4a16fa9f1e2b7d9d40217de0c95176d3a",
+      "register_hooks": "59685c626a94f69d1ca08e3230ed34b91379c0c957313543486931789736914e"
+    },
+    "hcu_sglang/layers/moe/deepep_w4a8.py": {
+      "_hcu_deepep_dispatcher": "9d659a4f6fe51c2407d5ce3694fc0fc5ea085af6159e5f19e5171e734b53653e",
+      "configure_glm_loop_ep": "fc5b6c6c94cf99f586fd2ca609a1e42a7f1e04ab609170cfd465e241a4c298b7",
+      "run_masked_moe_core": "e7faa768b88be8b00a7927b0f8700fa13b38f47b72751c9b63dc0247618dd060",
+      "run_contiguous_moe_core": "240c721bddfdc0d3f5be6ed285769fd17e6c4ecf9dfb756123eb8b1744344ed9"
+    },
+    "hcu_sglang/layers/moe/minimax_m31_mori.py": {
+      "_create_glm_loop_dispatcher": "c3715037798c504b6eacc6a3aee8cf9147c6eb2bc85d9877feb5a09bab138984",
+      "register_glm_loop_hooks": "227bf04e7d3cdac8468860939ff627221cfe81817e994bac54d3dd28f8cf607c"
+    },
+    "hcu_sglang/layers/quantization/compressed_w4a8.py": {
+      "_is_glm_loop": "267ca6c486c0f7ec180cd4a2ff1e3373aad564ff65c6ef62268585f76aca8f35",
+      "around_get_quant_method": "97ed843f11cbbe0d72da0bb895f3d37ecd4ab11e24b0b82d1393c0a0d08934e7"
+    },
+    "hcu_sglang/layers/quantization/compressed_w4a8_int8_moe.py": {
+      "_glm_loop_ep": "60747d83ec8b2e6612b63a6a8a0311f74710fa3720265b6fa33d9dfee321000f",
+      "is_glm_loop_w4a8_ep": "bc40fa6ef0b4ba197314b46957eef813040f9bfad9dc638058f5c32b3e68cc45",
+      "_channel_moe": "fd1a6a7d78fa443358bb1e3f7dd8ff8d44c98b985b6ed092c38659de86201a4c",
+      "GlmLoopW4A8Int8EPMoE": "721387c8bb54ce846706f5f1af3c2765f49777ff6fd5ed0ab8271202ca9d5e13",
+      "GlmLoopW4A8Int8EPMoE.create_moe_runner": "cc52c6ad2705ae75791559b990c1f32050ee0dcc3c636fbbcec90f2d3b1f39eb",
+      "GlmLoopW4A8Int8EPMoE.get_marlin_quant_info": "2303eb9467e24fdc4eb65799d57636e94f5408615d2f573b5973c0210d7d4194",
+      "GlmLoopW4A8Int8EPMoE.get_moe_runner_backend": "6b6a996f93c5af5c77b425d603cf17cd15398896fd5e274e13b8976eacede1e2",
+      "GlmLoopW4A8Int8EPMoE.process_weights_after_loading": "01b6219542e916fa6bbcc2147d9b1dc66541eebe9d26589dcfd2d5c63a198d04",
+      "GlmLoopW4A8Int8EPMoE.restore_weights_before_loading": "7b7038515e84bcb5465669038283715a92589698a239c1aa1aa77eb5f455fc90",
+      "GlmLoopW4A8Int8EPMoE.apply_weights": "8be2e4340ad29399c982e8fe7077df3a183b302272261282aa7631cd010941aa"
+    },
+    "hcu_sglang/layer_split_pipeline.py": {
+      "_replace_pipeline_guard": "eeb5c2bcfa229a896d9e9896bf3f562599a3bcd4b3660278c8315e174159357a"
+    },
+    "hcu_sglang/mem_cache/mla.py": {
+      "around_calculate_mla_kv_cache_dim": "74a77641b0997aecf5a562df8210e0c2344790182232cbda8bbcecf11c191988"
+    },
+    "hcu_sglang/mem_cache/dsa.py": {
+      "after_hybrid_swa_init": "611e3ed890bad62879eebb58176f56a7921cf2f905aed7f022a19ee984ca02d7"
+    },
+    "hcu_sglang/mem_cache/dsa_layer_split_integration.py": {
+      "GlmLoopPoolBudget": "a8606cb836ec5707a6dffa683fc7bb59325207bd0459b8eb0782acd5df8aa89c"
+    },
+    "hcu_sglang/mem_cache/dsa_cache_layer_split.py": {
+      "LayerSplitDSATokenToKVPool": "810c8886482f67b64139444c7451abaf550c6697e863075c141b8fcb4fd13e8d",
+      "LayerSplitIndexKeyCache": "12d120849285828a6d55e0b35afc9937f2a149ce6121ac57937f4c9f22cc753a",
+      "LayerSplitMLATokenToKVPool": "326e01e4470af4a6514cbadde4dafe291910a6da825a005fc7f8f88ac4dc3f2f",
+      "_LayerSplitMLA": "02f8b5c07546b0381e4a0daff204d212b08386df8058ca48c4cee510c2d9ea92",
+      "register_hooks": "1156cfdf04ff96f1fc1430ab6982eee05dcf4978d5d32da0466eaf538b3254dd"
+    },
+    "hcu_sglang/layers/attention/current_dsa/backend.py": {
+      "DeepseekSparseAttnBackend._forward_loop_mla": "593e45aa752511c5f4e6cd230317c30c9224f5dde9638b729d45489bd492faa2",
+      "DeepseekSparseAttnBackend._store_mla_kv": "733876e912ad1f62fddc5060a735e08d0e3081f7131b6ce30cf841901004a6f3"
+    },
+    "hcu_sglang/layers/attention/current_dsa/indexer.py": {
+      "_index_cache": "6a67c0a53d8ec9614a38e8514b9f02823e1c66d82711fc237d0b6b6c7c31b842",
+      "_bounded_mqa_chunks": "d9526a30d686d62155070356b1bddf3ce105e15586a22f18884d9c2dc74da90e"
+    },
+    "hcu_sglang/disagg/kv_storage.py": {
+      "_global_ids": "3239d087ba2c6a7c361a3e8011641ae6c5351e9d37185eabcc738065e7ee042c",
+      "_index_region": "f5bf4df8012ff3d841dd6516c94e80d0ab774bec5670f59ae786bb1974a02a11",
+      "_is_swa_dsa": "5bd6f41d91074175a4b1a0bee4f08edd6070f38fda6ab9ef8d160af8cdde30f8",
+      "_view": "20e7942e5a65b02283aac5b4d6bcbf22b999135d8072c9015f7c70a54166c43a",
+      "after_owner_region": "1892c89437871c79cd7ab8182e384116b48f928c98ab11392d8e7d33c6130668",
+      "after_static_entries": "81b18ccab908b1be451d5b2a74f247cded2d7dad1521a93347634adace27d738",
+      "is_mla_backend": "23ffe3b62052dcc5d8e54cf3ccf4e32a15f82654794343b1c3c9caf89d1cfd53",
+      "register_hooks": "47200269e15ea510a63768946966f56032405be4076a20d1ff6874598b95b618",
+      "setup_state_kv_args": "a235f56d02acd321021ff280b9a02e4da902a48aa9308cefc26c4ec790223c3b"
+    },
+    "hcu_sglang/multimodal/dsv41/cp.py": {
+      "prepare_cp_inputs": "a75eae869bf80780b963855d1f802754b4e0a0efb5c632b142eba46fdb1b1617"
+    },
+    "hcu_sglang/models/deepseek/current_v4/execution/core.py": {
+      "DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason": "cf61205c9edb346246dfb38ad29dfabe71b2f35df5847e03d79c81a068f0de23"
+    },
+    "hcu_sglang/speculative_dspark_worker.py": {
+      "_WorkerMethods._draft_context": "7dabef864207e34fbd225316d6de412c934d7a8d976f6045b1f20b1b0fd278be",
+      "register_hooks": "8b646eb7e51bf7ba0fcb08654359fcca841621ac252d061af9db7e2cda9d1450"
+    },
+    "hcu_sglang/glm54/__init__.py": {
+      "register": "053387c7b97337174c339ef3ce846f88faa6c25e3411291a539a597429dec6e3"
+    },
+    "hcu_sglang/glm54/attention.py": {
+      "_swa_mapping": "c3cbc45dbfcd1829e8e6c127acd7461ef35930d7ee43bdf20b88c556b9a5a427",
+      "forward": "d45c74598e67bef4d342bd3c533f52590ff7a8d137e6b2f5dd939277e9d9c1dd"
+    },
+    "hcu_sglang/glm54/ops.py": {
+      "launch": "42da0d37444dd091bf01b870e10f54e5b8090472089000b1396e74d14cbaeb85",
+      "slots": "53973050de567d79b0fa35ce217c82d8d1e864d5b8ead90583deac5918c7d1a8",
+      "_uk_stream": "4c0b04588638ec037624477bc4c3ba52d0bc62240a56fae61feba18bb3365b74",
+      "_UKCall": "474376b235672fe03992d989ac01dc0617b0d830c54726e875e2c72c2b0a81d3",
+      "uk_scope": "2aa68ccf666a256b7f301576ee9e49aae3aee832d0ca9f6b1a68bf06551757f5",
+      "use_uk_overlap": "4cb7ddac202243b504ec72b5363ded8c8db4ffaaab8e565f655815a8c58c1229",
+      "join_uk": "3cf18a0aca0b4ec534035f717b87e01a1652889a09015fc653dd9fda390e0b70",
+      "cp_absorb": "4295468fa87eadb0f76f7b8898ece72075c330b86e8c78543b4c88e2cc7757ce",
+      "prefill_split": "d9b27732d8092ead9ff116828cfff218b9d85fd4c081f75bf17836f59d21e06a",
+      "qlora_rms_int8": "cb1f632076e6cf0406c4dd85efa1daa22e36d2aa6070c35cc0f32e3436d272e7",
+      "swiglu": "43395660964b8836af3ea32ac311f30907791a5309ca4b3745a410ec8f7b0879"
+    },
+    "hcu_sglang/glm54/pages.py": {
+      "draft_rows": "defb52643eb0a73e1e8a693a72174af5e45a9343f1a93ef2493497204312c9b5"
+    },
+    "hcu_sglang/glm54/topk.py": {
+      "plan_top2048": "27f270c7d8c01c899de9ba9ce49daeab396128e2966d20f51439f21621ef1f05",
+      "_entry": "80f478e5df6f9f32e5dce4fcf50225887559397ad5bf007d730788fb2d048de5",
+      "_diagnostic_lib": "2f937a740cd5e7dfde2cf5777bdab0db8824497283f865403e8d5b735359fb95",
+      "reset_slow_counts": "dfbadb6025da3023fe9fb6677d36509bc51a4814b4e7dab1e6af574a6b77ae6f",
+      "read_slow_counts": "65214376dfbd27cbde8f32cfbff77b321770622f2991a5aec54f286afb70a3bf",
+      "_trace_counts": "4aa042849f1ffea4889ed757da596d93ceb8b987888cb6e308f08ef617a48ce3",
+      "start_trace": "fa960d7a6bcefd42da8c67eb0bb3a0714ca997dfd1bd4ec9a24d319a45463e32",
+      "stop_trace": "4a0485aa9ec294286f592a4c66e939b881d2dc55bcbe12aad4593c5a77d1e41a",
+      "glm_top2048": "b4b2f30c90d26b29520d1a3dbabfcca0c0e8b5b5196eca0e464246089736447d"
+    },
+    "hcu_sglang/layers/norm_current.py": {
+      "rms_forward_hip": "56b4128fb36cfe477d090da1df8547796765947a49aec7c93a33d7007c907e17"
+    },
+    "hcu_sglang/layers/quantization/compressed_int8.py": {
+      "apply_weights": "eb8f5010a63c27aa63bf7fd2c6ad1bab2bd889dc3e28267df57bd3499bb57385"
+    },
+    "hcu_sglang/layers/quantization/glm_loop_humming_mega.py": {
+      "_prefill_split": "6decf973176acda4ecf5d8027f0c3f3318925230100b82e79efd002772e5e16a",
+      "_reserve": "926365670e04e2011d0654249131ec05a740677178437842620c4f2c558b081c",
+      "_forward": "61b87a92b285418ba5af1de49035a34c78f533d588d734c20a1fd68f8f49e29d",
+      "_SkewStep": "6c58b56b6222ddee6baf6b48b0d65366d842d635200e99333dcdf8f977c46bc3",
+      "_prefill_binary": "d19361a82bc1242be9373322cf9b735e355093dde8aec6526612019a0bc2d924",
+      "_SkewSink": "ece00d571dbb1cb51f6658be2813847d0b8cc38f9f6bc11509ddfc13e9629802",
+      "_trace_batch": "3baca497b5a632d15afa1794c69bdc6926c2ff6f72177bf5e90b0669acd89bbe",
+      "register_hooks": "cbb5af981a473024513ad21ff1c3ecb99c87f96c86bdcf3e0bc21d2036b6e8f7"
+    },
+    "hcu_sglang/layers/quantization/glm_loop_humming_w8a8.py": {
+      "_QLora": "d1b4fbc677a2231112962e0fccda60517109125ff61ad9aa783bbe62f80ac4e7",
+      "qlora_scope": "d701b623d8fb200dae59efbc775c9300d67f0153282c3bc445ca80b8cc0a4db6",
+      "try_qlora_norm": "b12876d9dd8af1da8a494ddbbdc8e0adbf864e62b47bbbdf2aff01d182aaf7de",
+      "take_qlora_input": "fab4895aac9abc66316c798766d250f8639ae83043c9316439b8265911497f88"
+    },
+    "hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py": {
+      "_born_fp8_active": "2dd9a6bff174a6c60e082152946e301e3c3cb10ee0ec51fc1686a06e17aff57f",
+      "forward_absorb_prepare": "98f2e69a45e88c82c91941534558c8d57c13c952fe82b0d1f7ea17fcd2999d74",
+      "forward_absorb_core": "d8dd234243331380ced2503013eaa5c3fff697800e33727d47a58ca1321e02f6"
+    },
+    "hcu_sglang/glm54/draft_prefill.py": {
+      "TailRows": "a906dac6c9d75d4c81de37263ae32c4224040d10bb0618e0a5ff8b6869492444",
+      "_Execution": "d17975c2df76fa34b352113debc60070dd9e476b09b1bb7da5e11fe1ca651a93",
+      "active": "51c715216b9c107e871867c7ee11e1f8a846e261952d0236bd0d4252902dec3c",
+      "plan_for": "8a05ed5439a5cdc38ede555a8fc8a3860ad25678fd0e0fb570feac7b75937804",
+      "draft_scope": "f5066fccebf9e8614ab42fbd0ea9f70a9859ebc928fa4105c3fa8e307a720fe0",
+      "tail_windows": "ce952e6a820b3968d2332137e61947a373a4e7eab1edcf00e28370f39d99d3c4",
+      "tail_pmla": "cb8cfb1c49a0d0928d8ca126c57f74dbf79523bc0a0677fced8b182e197396e2",
+      "restore_before_ep": "ef5c7e14e08b07cefa5eb27b02d8a967a46d821d8c596daf5b367adfde09091d"
+    }
+  }
+}

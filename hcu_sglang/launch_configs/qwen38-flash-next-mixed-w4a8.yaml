@@ -1,0 +1,78 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Qwen3.8-Flash-Next Mixed W4A8, 4x with attention DP4 / EP4.
+#
+# W4A8 carries the largest set because its routing (QSA native paged attention,
+# compact prefill, routed INT8, MoE-C selection) all have to agree; a partially
+# applied set runs but produces different numbers.
+---
+version: 1
+name: qwen38-flash-next-mixed-w4a8
+
+match:
+  model_type: [qwen4_exp, qwen4_exp_text]
+  dtype: bfloat16
+  family: null
+  quantization: [slimquant_w4a8, slimquant_w4a8_marlin]
+
+auto:
+  SGLANG_HCU_QWEN4_PD:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "1"
+  SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:
+    when: {moe_a2a_backend: deepep}
+    value: "256"
+  SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "600"
+  SGLANG_HCU_PD_PREFILL_DRAIN_MODE:
+    when: {disaggregation_mode: prefill}
+    value: wait
+  SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING:
+    when: {disaggregation_mode: prefill, disaggregation_transfer_backend: mooncake}
+    value: "1"
+  SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS:
+    when: {disaggregation_mode: prefill, disaggregation_transfer_backend: mooncake}
+    value: "500"
+  SGLANG_HCU_PREFILL_MIXED_TIMEOUT:
+    when: {disaggregation_mode: prefill, enable_prefill_delayer: true, prefill_delayer_queue_min_ratio: 0}
+    value: "1"
+  SGLANG_HCU_PD_BALANCE:
+    when: {disaggregation_mode: [prefill, decode], disaggregation_transfer_backend: mooncake}
+    value: "1"
+  SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT:
+    when: {disaggregation_mode: [prefill, decode], disaggregation_transfer_backend: mooncake}
+    value: "100"
+  SGLANG_DISAGGREGATION_WAITING_TIMEOUT:
+    when: {disaggregation_mode: decode, disaggregation_transfer_backend: mooncake}
+    value: "100"
+
+env:
+  SGLANG_HCU_QWEN4_W4A8: "1"
+  HCU_SLIMQUANT: "0"
+  SGLANG_QWEN4_PREFILL_QSA_IMPL: "native-paged"
+  SGLANG_HCU_QSA_DECODE_IMPL: "native-paged"
+  GPU_MAX_HW_QUEUES: "2"
+  AITER_AR_MAX_SIZE_MB: "64"
+  SGLANG_HCU_QSA_PREFILL_KEY_SPAN: "4096"
+  SGLANG_HCU_QSA_PREFILL_LOGITS_MIB: "512"
+  SGLANG_HCU_QWEN_SILU_INT8_FUSION: "1"
+  SGLANG_QWEN4_SPLIT_HC_MIX: "1"
+  SGLANG_QWEN4_FLAT_STATE_SCATTER: "1"
+  SGLANG_USE_LIGHTOP: "1"
+  SGLANG_USE_FUSED_TOPK_SOFTMAX: "1"
+  SGLANG_USE_CAUSAL_CONV1D: "1"
+  SGLANG_USE_AITER_LINEAR_ATTN: "1"
+  SGLANG_USE_AITER_AR: "1"
+  W8A8_SUPPORT_METHODS: "3"
+  SGLANG_W4A8_TPMOE_BACKEND: aiter
+  SGLANG_FORCE_AITER_MOE_C: "1"
+  SGLANG_ROCM_USE_AITER_MOE: "0"
+  SGLANG_DP_USE_GATHERV: "1"
+  SGLANG_MOE_C_NATIVE_SORT: "1"
+  SGLANG_QWEN4_COMPACT_PREFILL: "1"
+  SGLANG_QWEN4_LOCAL_ROUTING: "1"
+  SGLANG_QWEN4_ROUTED_INT8: "1"
+  SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND: python
+  SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK: "1"

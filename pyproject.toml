@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hcu-sglang-plugin"
+version = "1.0.0.dev0"
+description = "SGLang HCU runtime plugin and development methods"
+requires-python = ">=3.10"
+dependencies = ["sglang==1.0.0", "PyYAML>=6"]
+license = {file = "LICENSE"}
+
+[project.entry-points."sglang.srt.plugins"]
+hcu = "hcu_sglang:register"
+hcu_minimax_m31 = "hcu_sglang.models.minimax_m31:register"
+
+[project.entry-points."sglang.multimodal_gen.plugins"]
+hcu = "hcu_sglang.multimodal_gen:register"
+hcu_diffusion = "hcu_sglang.multimodal_gen:register"
+
+[project.scripts]
+hcu-sglang-serve = "hcu_sglang.__main__:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hcu_sglang*"]
+exclude = ["hcu_sglang.__pycache__", "hcu_sglang.*.__pycache__"]
+
+[tool.setuptools.package-data]
+hcu_sglang = ["glm54/kernels/*/csrc/*", "layers/quantization/tuned_config_gfx936.json", "layers/quantization/tuned_config_gfx938.json", "launch_configs/*.yaml", "mem_cache/cpp_utils/*.cpp", "multimodal_gen/csrc/flux2_*.hip", "layers/attention/linear/csrc/*", "layers/moe/csrc/glm53_fp8_k1_indirect.cu", "layers/moe/csrc/glm53_fp8_k1_wasp.cuh", "layers/moe/csrc/glm53_fp8_prefill_ops.source.json", "layers/quantization/csrc/glm53_fp8_token_inverse.source.json", "layers/quantization/csrc/glm53_fp8_decode_skinny.source.json", "mem_cache/rust_tree_core/crate/**/*", "mem_cache/rust_tree_core/crate/.gitignore", "jit_overlay/**/*", "models/deepseek/current_v4/hcu_backend/csrc/*", "models/deepseek/current_v4/execution/aiter_intree_configs/**/*"]
+
+[tool.setuptools.exclude-package-data]
+hcu_sglang = ["**/__pycache__/*", "**/*.pyc"]

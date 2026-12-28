@@ -1,0 +1,37 @@
+version: 1
+name: qwen4-35b-a3b-bf16
+
+match:
+  model_type: [qwen4_exp, qwen4_moe]
+  dtype: bfloat16
+  family: null
+  quant_method: null
+  is_35b: true
+  quantization: null
+
+auto:
+  PYTORCH_ALLOC_CONF:
+    when: {qwen4_35b_pinned_allocator: true}
+    value: "pinned_max_round_threshold_mb:1024"
+  HSA_USERPTR_FOR_PAGED_MEM:
+    when: {ple_offload_embedding: true, ple_offload_backend: pinned, qwen4_35b_pinned_ple: true}
+    value: "0"
+  SGLANG_HCU_QWEN4_PD:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "1"
+  SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:
+    when: {moe_a2a_backend: deepep}
+    value: "256"
+  SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "600"
+
+env:
+  SGLANG_HCU_QWEN4_KV_STORAGE: "1"
+  SGLANG_HCU_QSA_DECODE_IMPL: "native-paged"
+  SGLANG_USE_LIGHTOP: "1"
+  SGLANG_USE_FUSED_TOPK_SOFTMAX: "1"
+  SGLANG_USE_CAUSAL_CONV1D: "1"
+  SGLANG_USE_AITER_LINEAR_ATTN: "1"
+  SGLANG_USE_AITER_AR: "1"
+  SGLANG_ROCM_USE_AITER_MOE: "1"

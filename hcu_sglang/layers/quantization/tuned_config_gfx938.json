@@ -1,0 +1,1802 @@
+{
+  "schema_version": 1,
+  "schedule_version": 1,
+  "name": "glm-5.4_gfx938_64cu",
+  "target": {
+    "arch": "gfx938",
+    "num_cu": 64
+  },
+  "meta": {
+    "kind": "model",
+    "model": "glm-5.4",
+    "precisions": [
+      "w4a8_int8",
+      "w8a8_int8"
+    ],
+    "family_abi": {
+      "w4a8_int8": 1,
+      "w8a8_int8": 1
+    },
+    "kernel_fingerprint": {
+      "w4a8_int8": "320e3959a3b6",
+      "w8a8_int8": "cb336580c15a"
+    },
+    "tuning": {
+      "status": "complete",
+      "preset": "balanced",
+      "verified_workloads": 295,
+      "source_sha": {
+        "w4a8_int8": "320e3959a3b6",
+        "w8a8_int8": "cb336580c15a"
+      },
+      "measured_source_sha": {
+        "w4a8_int8": "6156e491d604",
+        "w8a8_int8": "c27c88ac3f5a"
+      }
+    }
+  },
+  "policies": {
+    "w4a8_int8": {
+      "grouped_contiguous": {
+        "16:4096:6144": {
+          "ranges": [
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "static_bm128_nw4_gn1",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "32:4096:6144": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "32:6144:2048": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "8:4096:6144": {
+          "ranges": [
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "static_bm128_nw4_gn4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "static_bm128_nw4_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "static_bm128_nw4_gn1",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "static_bm128_nw4_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "8:6144:2048": {
+          "ranges": [
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "static_bm128_nw4_gn4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        }
+      },
+      "grouped_masked": {
+        "16:4096:6144": {
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": "slider_adapt",
+              "ctas": 128,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "static_bm128_nw4_gn1",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "16:6144:2048": {
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": "slider_adapt",
+              "ctas": 128,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2,
+              "m_max": 2,
+              "schedule": "slider_adapt",
+              "ctas": 192,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "32:4096:6144": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": "slider_adapt",
+              "ctas": 128,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        }
+      }
+    },
+    "w8a8_int8": {
+      "dense": {
+        "128:6144": {
+          "ranges": [
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "16384:2048": {
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 2,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "w8_dense_n64_w2",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "2048:6144": {
+          "ranges": [
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "24576:6144": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 2,
+              "schedule": "w8_dense_n64_w2",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n64_w2",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n64_w2",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm128_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm128_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "static_bm128_nw8_gn1_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "2624:6144": {
+          "ranges": [
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n128_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "static_bm128_nw4_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "static_bm128_nw4_gn4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "static_bm128_nw4_gn4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "4096:2048": {
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2,
+              "m_max": 2,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "4096:6144": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 2,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "w8_dense_n128_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "576:6144": {
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 2,
+              "schedule": "w8_dense_n32_w2_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n32_w8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n32_w2_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_w2_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "w8_dense_n32_w2_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n32_w2_s8",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "static_bm128_nw4_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "static_bm128_nw8_gn0",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "6144:12288": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n128_s4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "w8_dense_n128_s4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "w8_dense_n128_s4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "6144:16384": {
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 2,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 1024,
+              "m_max": 1024,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        },
+        "6144:2048": {
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 2,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 12,
+              "m_max": 12,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 24,
+              "m_max": 24,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": "w8_dense_n32_stream",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 48,
+              "m_max": 48,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": "w8_dense_n32_w4",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 96,
+              "m_max": 96,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 128,
+              "m_max": 128,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 256,
+              "m_max": 256,
+              "schedule": "w8_dense_prefill_bm64_bn128",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 512,
+              "m_max": 512,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            },
+            {
+              "m_min": 16384,
+              "m_max": 16384,
+              "schedule": "w8_dense_bk128_pipe",
+              "ctas": 0,
+              "ctas_mode": "abs",
+              "out_dtype": "bfloat16"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "variants": {
+    "skew": {
+      "description": "Auto-Tuned skewed/hotspot MoE expert routing overrides",
+      "policies": {
+        "w4a8_int8": {
+          "grouped_contiguous": {
+            "16:4096:6144": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "slider_bm32_bk128",
+                  "ctas": 128,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 8,
+                  "m_max": 8,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "slider_bm32_bk128",
+                  "ctas": 192,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "slider_bm64_8kb",
+                  "ctas": 192,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 4096,
+                  "m_max": 4096,
+                  "schedule": "static_bm128_nw8_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "16:6144:2048": {
+              "ranges": [
+                {
+                  "m_min": 4,
+                  "m_max": 4,
+                  "schedule": "static_bm128_nw4_gn4",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "32:4096:6144": {
+              "ranges": [
+                {
+                  "m_min": 4,
+                  "m_max": 4,
+                  "schedule": "slider_bm32_bk128",
+                  "ctas": 192,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 8,
+                  "m_max": 8,
+                  "schedule": "static_bm128_nw4_gn4",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "32:6144:2048": {
+              "ranges": [
+                {
+                  "m_min": 4,
+                  "m_max": 4,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 8,
+                  "m_max": 8,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "8:4096:6144": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "slider_bm32_bk128",
+                  "ctas": 128,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 8,
+                  "m_max": 8,
+                  "schedule": "static_bm128_nw4_gn4",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "slider_bm32_bk128",
+                  "ctas": 192,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "static_bm128_nw4_gn4",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 64,
+                  "m_max": 64,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "8:6144:2048": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 4,
+                  "m_max": 4,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 8,
+                  "m_max": 8,
+                  "schedule": "static_bm128_nw4_gn4",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 64,
+                  "m_max": 64,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            }
+          },
+          "grouped_masked": {
+            "16:4096:6144": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "slider_adapt",
+                  "ctas": 128,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 2,
+                  "m_max": 2,
+                  "schedule": "slider_adapt",
+                  "ctas": 192,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 12,
+                  "m_max": 12,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 16,
+                  "m_max": 16,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 24,
+                  "m_max": 24,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 48,
+                  "m_max": 48,
+                  "schedule": "static_bm128_nw4_gn1",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 64,
+                  "m_max": 64,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "16:6144:2048": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "slider_adapt",
+                  "ctas": 128,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 4,
+                  "m_max": 4,
+                  "schedule": "slider_adapt",
+                  "ctas": 192,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "32:4096:6144": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "slider_adapt",
+                  "ctas": 128,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 24,
+                  "m_max": 24,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            },
+            "32:6144:2048": {
+              "ranges": [
+                {
+                  "m_min": 1,
+                  "m_max": 1,
+                  "schedule": "slider_adapt",
+                  "ctas": 128,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 24,
+                  "m_max": 24,
+                  "schedule": "static_bm128_nw4_gn0",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                },
+                {
+                  "m_min": 32,
+                  "m_max": 32,
+                  "schedule": "static_bm128_nw8_gn1_stream",
+                  "ctas": 0,
+                  "ctas_mode": "abs",
+                  "out_dtype": "bfloat16"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

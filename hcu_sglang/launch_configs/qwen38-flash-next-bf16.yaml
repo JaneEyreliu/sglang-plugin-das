@@ -1,0 +1,44 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Qwen3.8-Flash-Next BF16, 8x (TP8) on one node.
+#
+# No W8A8_SUPPORT_METHODS here: that flag has no BF16 consumer, so carrying it
+# would only mislead readers into thinking weight quantization is configured.
+---
+version: 1
+name: qwen38-flash-next-bf16
+
+match:
+  model_type: qwen4_exp
+  source_model_type: null
+  dtype: bfloat16
+  family: null
+  quant_method: null
+  is_35b: false
+  quantization: null
+
+auto:
+  SGLANG_HCU_QWEN4_PD:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "1"
+  SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:
+    when: {moe_a2a_backend: deepep}
+    value: "256"
+  SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "600"
+
+env:
+  SGLANG_HCU_QWEN4_KV_STORAGE: "1"
+  SGLANG_USE_LIGHTOP: "1"
+  SGLANG_USE_FUSED_TOPK_SOFTMAX: "1"
+  SGLANG_USE_CAUSAL_CONV1D: "1"
+  SGLANG_USE_AITER_LINEAR_ATTN: "1"
+  SGLANG_USE_AITER_AR: "1"
+  SGLANG_ROCM_USE_AITER_MOE: "1"
+
+require:
+  # TP8 is what the recipe is validated for; a narrower TP changes the
+  # per-rank MoE sharding and was never checked.
+  - args: {tp_size: ["8"]}

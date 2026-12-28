@@ -1,0 +1,476 @@
+{
+  "schema_version": 1,
+  "schedule_version": 1,
+  "name": "glm-5.4_gfx936_80cu",
+  "target": {
+    "arch": "gfx936",
+    "num_cu": 80
+  },
+  "meta": {
+    "kind": "model",
+    "model": "glm-5.4",
+    "family_abi": {
+      "w4a8_int8": 1,
+      "w8a8_int8": 1
+    },
+    "precisions": [
+      "w4a8_int8",
+      "w8a8_int8"
+    ],
+    "kernel_fingerprint": {
+      "w4a8_int8": "320e3959a3b6",
+      "w8a8_int8": "cb336580c15a"
+    },
+    "tuning": {
+      "source_sha": {
+        "w4a8_int8": "320e3959a3b6",
+        "w8a8_int8": "cb336580c15a"
+      },
+      "verified_workloads": 55,
+      "preset": "full+CTA-R2",
+      "status": "calibrated",
+      "measured_source_sha": {
+        "w4a8_int8": "ff3b7889e42b",
+        "w8a8_int8": "18a994d3bf99"
+      }
+    }
+  },
+  "policies": {
+    "w4a8_int8": {
+      "grouped_contiguous": {
+        "16:4096:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 2,
+              "m_max": 2,
+              "schedule": 1,
+              "ctas": 128
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 1,
+              "ctas": 128
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 1,
+              "ctas": 128
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 2,
+              "ctas": 128
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 2,
+              "ctas": 128
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": 22,
+              "ctas": 0
+            }
+          ]
+        },
+        "16:6144:2048": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": 10,
+              "ctas": 0
+            },
+            {
+              "m_min": 2,
+              "m_max": 2,
+              "schedule": 1,
+              "ctas": 240
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 1,
+              "ctas": 240
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 1,
+              "ctas": 240
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 1,
+              "ctas": 240
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 2,
+              "ctas": 240
+            },
+            {
+              "m_min": 4096,
+              "m_max": 4096,
+              "schedule": 22,
+              "ctas": 0
+            }
+          ]
+        },
+        "32:4096:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 2048,
+              "m_max": 2048,
+              "schedule": 22,
+              "ctas": 0
+            }
+          ]
+        },
+        "8:4096:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 2,
+              "ctas": 240
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": 10,
+              "ctas": 0
+            }
+          ]
+        },
+        "8:6144:2048": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": 11,
+              "ctas": 0
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 1,
+              "ctas": 240
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 1,
+              "ctas": 320
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 1,
+              "ctas": 240
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 19,
+              "ctas": 0
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": 10,
+              "ctas": 0
+            }
+          ]
+        }
+      }
+    },
+    "w8a8_int8": {
+      "dense": {
+        "128:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 42,
+              "ctas": 0
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": 42,
+              "ctas": 0
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": 11,
+              "ctas": 0
+            }
+          ]
+        },
+        "16384:2048": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 7,
+              "ctas": 440
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": 8,
+              "ctas": 470
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": 35,
+              "ctas": 0
+            }
+          ]
+        },
+        "24576:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": 51,
+              "ctas": 0
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 51,
+              "ctas": 0
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 51,
+              "ctas": 0
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 51,
+              "ctas": 0
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": 33,
+              "ctas": 0
+            }
+          ]
+        },
+        "2624:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 46,
+              "ctas": 0
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": 22,
+              "ctas": 0
+            }
+          ]
+        },
+        "4096:2048": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 42,
+              "ctas": 0
+            }
+          ]
+        },
+        "4096:6144": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 1,
+              "m_max": 1,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 4,
+              "m_max": 4,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 8,
+              "m_max": 8,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 16,
+              "m_max": 16,
+              "schedule": 43,
+              "ctas": 0
+            },
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 42,
+              "ctas": 0
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": 25,
+              "ctas": 0
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": 34,
+              "ctas": 0
+            }
+          ]
+        },
+        "6144:12288": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 55,
+              "ctas": 0
+            }
+          ]
+        },
+        "6144:16384": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 55,
+              "ctas": 0
+            }
+          ]
+        },
+        "6144:2048": {
+          "ctas_mode": "abs",
+          "out_dtype": "bfloat16",
+          "default_pool": false,
+          "ranges": [
+            {
+              "m_min": 32,
+              "m_max": 32,
+              "schedule": 41,
+              "ctas": 0
+            },
+            {
+              "m_min": 64,
+              "m_max": 64,
+              "schedule": 41,
+              "ctas": 0
+            },
+            {
+              "m_min": 8192,
+              "m_max": 8192,
+              "schedule": 34,
+              "ctas": 0
+            }
+          ]
+        }
+      }
+    }
+  }
+}

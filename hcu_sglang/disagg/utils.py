@@ -1,0 +1,1483 @@
+from __future__ import annotations
+
+import logging
+import random
+import threading
+from collections import deque
+from contextlib import nullcontext
+from enum import Enum
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+    overload,
+)
+
+import msgspec
+import numpy as np
+import torch
+import torch.distributed as dist
+from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_disagg
+from sglang.srt.utils import is_npu
+
+from hcu_sglang.disagg.state_layout import (
+    pack_state_types,
+    resolve_state_component_dst_index,
+)
+
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.base.conn import KVArgs, StateType
+    from sglang.srt.disaggregation.common.conn import (
+        CommonKVBootstrapServer,
+        CommonKVManager,
+        CommonKVReceiver,
+        CommonKVSender,
+    )
+    from sglang.srt.managers.schedule_batch import Req
+
+if is_npu():
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+        DSV4NPUTokenToKVPool,
+    )
+
+#########################
+# Constants & Enums
+#########################
+FAKE_BOOTSTRAP_HOST = "2.2.2.2"
+
+
+#########################
+# Metadata Buffers
+#########################
+
+
+class PDHiddenRowPool:
+    """Compact row pool for PD hidden-state transfer."""
+
+    def __init__(
+        self,
+        size: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        device: str = "cpu",
+    ):
+        self.size = max(0, int(size))
+        self.hidden_size = int(hidden_size)
+        self.dtype = dtype
+        self.device = device
+        self.buffer = torch.zeros(
+            (self.size, self.hidden_size), dtype=dtype, device=device
+        )
+        self._free_intervals = [(0, self.size - 1)] if self.size else []
+        self._free_count = self.size
+        self.lock = threading.Lock()
+
+    def available_size(self) -> int:
+        with self.lock:
+            return self._free_count
+
+    def alloc(self, n: int) -> Optional[List[int]]:
+        n = int(n)
+        if n <= 0:
+            return []
+        with self.lock:
+            if n > self._free_count:
+                return None
+
+            for interval_idx, (start, end) in enumerate(self._free_intervals):
+                if end - start + 1 < n:
+                    continue
+                allocated_end = start + n - 1
+                if allocated_end == end:
+                    self._free_intervals.pop(interval_idx)
+                else:
+                    self._free_intervals[interval_idx] = (allocated_end + 1, end)
+                self._free_count -= n
+                return list(range(start, allocated_end + 1))
+
+            # Preserve the previous fallback behavior when fragmentation leaves
+            # no contiguous run: consume the lowest free rows across intervals.
+            remaining = n
+            indices = []
+            updated_intervals = []
+            for start, end in self._free_intervals:
+                if remaining == 0:
+                    updated_intervals.append((start, end))
+                    continue
+                take = min(remaining, end - start + 1)
+                indices.extend(range(start, start + take))
+                remaining -= take
+                if start + take <= end:
+                    updated_intervals.append((start + take, end))
+            self._free_intervals = updated_intervals
+            self._free_count -= n
+            return indices
+
+    def free(self, indices: Optional[List[int]]) -> None:
+        if not indices:
+            return
+        with self.lock:
+            candidates = sorted(
+                int(idx) for idx in indices if 0 <= int(idx) < self.size
+            )
+            if not candidates:
+                return
+
+            interval_idx = 0
+            last_candidate = None
+            to_free = []
+            for idx in candidates:
+                if idx == last_candidate:
+                    continue
+                last_candidate = idx
+                while (
+                    interval_idx < len(self._free_intervals)
+                    and self._free_intervals[interval_idx][1] < idx
+                ):
+                    interval_idx += 1
+                if (
+                    interval_idx < len(self._free_intervals)
+                    and self._free_intervals[interval_idx][0] <= idx
+                ):
+                    continue
+                to_free.append(idx)
+            if not to_free:
+                return
+
+            freed_intervals = []
+            start = end = to_free[0]
+            for idx in to_free[1:]:
+                if idx == end + 1:
+                    end = idx
+                else:
+                    freed_intervals.append((start, end))
+                    start = end = idx
+            freed_intervals.append((start, end))
+
+            merged = []
+            existing_idx = freed_idx = 0
+            while existing_idx < len(self._free_intervals) or freed_idx < len(
+                freed_intervals
+            ):
+                if freed_idx == len(freed_intervals) or (
+                    existing_idx < len(self._free_intervals)
+                    and self._free_intervals[existing_idx][0]
+                    < freed_intervals[freed_idx][0]
+                ):
+                    interval = self._free_intervals[existing_idx]
+                    existing_idx += 1
+                else:
+                    interval = freed_intervals[freed_idx]
+                    freed_idx += 1
+                if merged and interval[0] <= merged[-1][1] + 1:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], interval[1]))
+                else:
+                    merged.append(interval)
+            self._free_intervals = merged
+            self._free_count += len(to_free)
+
+    def write(self, indices: List[int], hidden: torch.Tensor) -> None:
+        if not indices:
+            return
+        if hidden.shape[0] != len(indices):
+            raise ValueError(
+                "PD hidden row count mismatch: "
+                f"hidden={hidden.shape[0]}, indices={len(indices)}"
+            )
+        if hidden.shape[-1] > self.hidden_size:
+            raise ValueError(
+                "PD hidden width exceeds row pool width: "
+                f"hidden={hidden.shape[-1]}, pool={self.hidden_size}"
+            )
+        hidden = hidden.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        hidden_width = hidden.shape[-1]
+        first = int(indices[0])
+        contiguous = all(int(idx) == first + i for i, idx in enumerate(indices))
+        if contiguous:
+            dst = self.buffer[first : first + len(indices)]
+            if hidden_width < self.hidden_size:
+                dst.zero_()
+            dst[:, :hidden_width].copy_(hidden)
+            return
+
+        index_tensor = torch.as_tensor(indices, dtype=torch.long, device=self.device)
+        if hidden_width < self.hidden_size:
+            self.buffer[index_tensor, :] = 0
+        self.buffer[index_tensor, :hidden_width] = hidden
+
+    def read(self, indices: List[int]) -> torch.Tensor:
+        if not indices:
+            return torch.empty(
+                (0, self.hidden_size), dtype=self.dtype, device=self.device
+            )
+        index_tensor = torch.as_tensor(indices, dtype=torch.long, device=self.device)
+        return self.buffer[index_tensor].clone()
+
+    def read_view(self, indices: List[int]) -> torch.Tensor:
+        if not indices:
+            return torch.empty(
+                (0, self.hidden_size), dtype=self.dtype, device=self.device
+            )
+        first = int(indices[0])
+        contiguous = all(int(idx) == first + i for i, idx in enumerate(indices))
+        if contiguous:
+            return self.buffer[first : first + len(indices)]
+        return self.read(indices)
+
+    def get_state_buf_infos(self):
+        if self.size <= 0:
+            return [], [], []
+        return [self.buffer.data_ptr()], [self.buffer.nbytes], [self.buffer[0].nbytes]
+
+
+class PDHiddenTransferPlan(msgspec.Struct):
+    row_count: int
+    item_len: int
+    row_chunks: List[Dict[str, Any]]
+
+    @classmethod
+    def build(cls, row_count: int, item_len: int) -> "PDHiddenTransferPlan":
+        row_count = int(row_count)
+        item_len = int(item_len)
+        if row_count <= 0:
+            return cls(row_count=0, item_len=item_len, row_chunks=[])
+        return cls(
+            row_count=row_count,
+            item_len=item_len,
+            row_chunks=[{"row_start": 0, "row_len": row_count}],
+        )
+
+    def to_dynamic_dst(self, ptr: int = 0) -> Dict[str, Any]:
+        return {
+            "ptr": int(ptr),
+            "nbytes": int(self.row_count * self.item_len),
+            "item_len": int(self.item_len),
+            "row_count": int(self.row_count),
+            "row_chunks": [dict(chunk) for chunk in self.row_chunks],
+        }
+
+    @staticmethod
+    def trim_dynamic_dst(
+        dynamic_dst: Dict[str, Any],
+        *,
+        offset: int,
+        new_row_count: int,
+        old_row_count: int,
+    ) -> Dict[str, Any]:
+        new_dynamic_dst = dict(dynamic_dst)
+        item_len = int(new_dynamic_dst.get("item_len", 0))
+        offset = int(offset)
+        new_row_count = int(new_row_count)
+        old_row_count = int(old_row_count)
+        old_chunks = [dict(chunk) for chunk in new_dynamic_dst.get("row_chunks") or []]
+
+        new_dynamic_dst["row_count"] = new_row_count
+        new_dynamic_dst["nbytes"] = int(new_row_count * item_len)
+
+        if old_chunks and "ptr" in old_chunks[0]:
+            new_chunks = []
+            for old_chunk in old_chunks:
+                chunk_start = int(old_chunk.get("row_start", 0))
+                chunk_len = int(old_chunk.get("row_len", 0))
+                chunk_end = chunk_start + chunk_len
+                overlap_start = max(chunk_start, offset)
+                overlap_end = min(chunk_end, old_row_count)
+                if overlap_end <= overlap_start:
+                    continue
+                new_chunks.append(
+                    {
+                        "row_start": int(overlap_start - offset),
+                        "row_len": int(overlap_end - overlap_start),
+                        "ptr": int(old_chunk["ptr"])
+                        + int(overlap_start - chunk_start) * item_len,
+                        "nbytes": int((overlap_end - overlap_start) * item_len),
+                    }
+                )
+            new_dynamic_dst["row_chunks"] = new_chunks
+            new_dynamic_dst["ptr"] = int(new_chunks[0]["ptr"]) if new_chunks else 0
+            return new_dynamic_dst
+
+        if item_len > 0:
+            new_dynamic_dst["ptr"] = (
+                int(new_dynamic_dst.get("ptr", 0)) + offset * item_len
+            )
+        plan = PDHiddenTransferPlan.build(new_row_count, item_len)
+        new_dynamic_dst["row_chunks"] = plan.row_chunks
+        return new_dynamic_dst
+
+
+class MetadataBuffers:
+    def __init__(
+        self,
+        size: int,
+        hidden_size: int,
+        hidden_states_dtype: torch.dtype,
+        max_sampling_mask_tokens: int,
+        max_top_logprobs_num: int = 128,
+        custom_mem_pool: torch.cuda.MemPool = None,
+        output_dsa_topk_indices_dim: int = 0,
+        *,
+        kv_checksum_enabled: bool = False,
+        pd_hidden_pool_size: int = 0,
+        pd_hidden_size: int = 0,
+        pd_hidden_device: str = "cpu",
+    ):
+        self.custom_mem_pool = custom_mem_pool
+        self.output_dsa_topk_indices_dim = output_dsa_topk_indices_dim
+        self.pd_hidden_pool: Optional[PDHiddenRowPool] = None
+        if pd_hidden_pool_size > 0 and pd_hidden_size > 0:
+            self.pd_hidden_pool = PDHiddenRowPool(
+                pd_hidden_pool_size,
+                pd_hidden_size,
+                hidden_states_dtype,
+                device=pd_hidden_device,
+            )
+        if max_sampling_mask_tokens is None:
+            max_sampling_mask_tokens = (
+                envs.SGLANG_DISAGGREGATION_SAMPLING_MASK_MAX_TOKENS.get()
+            )
+        self.enable_sampling_mask = envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
+        bootstrap_room_dtype = torch.uint64
+        device = "cpu"
+        if is_npu():
+            # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
+            device = "npu"
+            # TODO: Fix me when npu backend supports torch.uint64
+            bootstrap_room_dtype = torch.int64
+        elif self.custom_mem_pool:
+            # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
+            device = "cpu"
+        elif envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+            device = "cuda"
+        with (
+            torch.cuda.use_mem_pool(self.custom_mem_pool)
+            if self.custom_mem_pool
+            else nullcontext()
+        ):
+            # TODO: abort top_logprobs_num > 128 in PD
+
+            # We transfer the metadata of first output token to decode
+            # The minimal size for RDMA is 64Bytes, so we pad it to > 64Bytes
+            self.output_ids = torch.zeros((size, 16), dtype=torch.int32, device=device)
+            self.cached_tokens = torch.zeros(
+                (size, 16), dtype=torch.int32, device=device
+            )
+            self.output_token_logprobs_val = torch.zeros(
+                (size, 16), dtype=torch.float32, device=device
+            )
+            self.output_token_logprobs_idx = torch.zeros(
+                (size, 16), dtype=torch.int32, device=device
+            )
+            self.output_top_logprobs_val = torch.zeros(
+                (size, max_top_logprobs_num), dtype=torch.float32, device=device
+            )
+            self.output_top_logprobs_idx = torch.zeros(
+                (size, max_top_logprobs_num), dtype=torch.int32, device=device
+            )
+            self.output_token_sampling_mask_len = None
+            self.output_token_sampling_mask_idx = None
+            self.output_token_sampling_logprobs = None
+            if self.enable_sampling_mask:
+                self.output_token_sampling_mask_len = torch.zeros(
+                    (size, 16), dtype=torch.int32, device=device
+                )
+                self.output_token_sampling_mask_idx = torch.zeros(
+                    (size, max_sampling_mask_tokens), dtype=torch.int32, device=device
+                )
+                self.output_token_sampling_logprobs = torch.zeros(
+                    (size, max_sampling_mask_tokens),
+                    dtype=torch.float32,
+                    device=device,
+                )
+            # For PD + spec decode
+            self.output_topk_p = torch.zeros(
+                (size, 16), dtype=torch.float32, device=device
+            )
+            self.output_topk_index = torch.zeros(
+                (size, 16), dtype=torch.int64, device=device
+            )
+            self.output_hidden_states = torch.zeros(
+                (size, hidden_size), dtype=hidden_states_dtype, device=device
+            )
+            if self.output_dsa_topk_indices_dim > 0:
+                self.output_dsa_topk_indices = torch.full(
+                    (size, self.output_dsa_topk_indices_dim),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                )
+            else:
+                self.output_dsa_topk_indices = None
+            # Request validation: store bootstrap_room to detect metadata corruption
+            self.bootstrap_room = torch.zeros(
+                (size, 8), dtype=bootstrap_room_dtype, device=device
+            )
+
+        self.kv_checksum: torch.Tensor | None = None
+        if kv_checksum_enabled:
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ):
+                # Width 8 (uint64) keeps the per-row size at the 64 B RDMA minimum.
+                self.kv_checksum = torch.zeros(
+                    (self.output_ids.shape[0], 8),
+                    dtype=self.bootstrap_room.dtype,
+                    device=self.bootstrap_room.device,
+                )
+
+    def set_kv_checksum(self, req: Req, value: int) -> None:
+        self.kv_checksum[req.metadata_buffer_index, 0] = value
+
+    def get_kv_checksum(self, idx: int) -> int:
+        return int(self.kv_checksum[idx, 0].item())
+
+    def get_buf_infos(self):
+        bufs = [
+            self.output_ids,
+            self.cached_tokens,
+            self.output_token_logprobs_val,
+            self.output_token_logprobs_idx,
+            self.output_top_logprobs_val,
+            self.output_top_logprobs_idx,
+            self.output_token_sampling_mask_len,
+            self.output_token_sampling_mask_idx,
+            self.output_token_sampling_logprobs,
+            self.output_topk_p,
+            self.output_topk_index,
+            self.output_hidden_states,
+        ]
+        if self.output_dsa_topk_indices is not None:
+            bufs.append(self.output_dsa_topk_indices)
+        bufs.append(self.bootstrap_room)
+        if self.kv_checksum is not None:
+            bufs.append(self.kv_checksum)
+        bufs = [buf for buf in bufs if buf is not None]
+        ptrs = [buf.data_ptr() for buf in bufs]
+        data_lens = [buf.nbytes for buf in bufs]
+        item_lens = [buf[0].nbytes for buf in bufs]
+        return ptrs, data_lens, item_lens
+
+    def get_buf(self, idx: int):
+        ret = (
+            self.output_ids[idx].clone(),
+            self.cached_tokens[idx].clone(),
+            self.output_token_logprobs_val[idx].clone(),
+            self.output_token_logprobs_idx[idx].clone(),
+            self.output_top_logprobs_val[idx].clone(),
+            self.output_top_logprobs_idx[idx].clone(),
+            (
+                self.output_token_sampling_mask_len[idx].clone()
+                if self.enable_sampling_mask
+                else None
+            ),
+            (
+                self.output_token_sampling_mask_idx[idx].clone()
+                if self.enable_sampling_mask
+                else None
+            ),
+            (
+                self.output_token_sampling_logprobs[idx].clone()
+                if self.enable_sampling_mask
+                else None
+            ),
+            self.output_topk_p[idx].clone(),
+            self.output_topk_index[idx].clone(),
+            self.output_hidden_states[idx].clone(),
+            (
+                self.output_dsa_topk_indices[idx].clone()
+                if self.output_dsa_topk_indices is not None
+                else None
+            ),
+            self.bootstrap_room[idx].clone(),
+        )
+        return ret
+
+    def set_buf(self, req: Req):
+
+        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+        # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
+        # counts and slots 4-6 are reused for multimodal prompt token counts
+        # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
+        # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video.
+        self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
+        self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
+        self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
+        self.cached_tokens[req.metadata_buffer_index][3] = req.cached_tokens_storage
+
+        # Compute multimodal prompt token counts on the prefill node so decode
+        # can report them in usage.
+        image_t, audio_t, video_t = req.get_mm_token_counts()
+        self.cached_tokens[req.metadata_buffer_index][4] = image_t
+        self.cached_tokens[req.metadata_buffer_index][5] = audio_t
+        self.cached_tokens[req.metadata_buffer_index][6] = video_t
+        if req.return_logprob:
+            if req.logprob.output_token_logprobs_val:  # not none or empty list
+                self.output_token_logprobs_val[req.metadata_buffer_index][0] = (
+                    req.logprob.output_token_logprobs_val[0]
+                )
+            if req.logprob.output_token_logprobs_idx:  # not none or empty list
+                self.output_token_logprobs_idx[req.metadata_buffer_index][0] = (
+                    req.logprob.output_token_logprobs_idx[0]
+                )
+
+            if req.logprob.output_top_logprobs_val:  # not none or empty list
+                top_logprobs_len = len(req.logprob.output_top_logprobs_val[0])
+                max_top_logprobs_len = self.output_top_logprobs_val.shape[1]
+                if top_logprobs_len > max_top_logprobs_len:
+                    raise RuntimeError(
+                        f"top_logprobs_num {top_logprobs_len} exceeds "
+                        f"disaggregation metadata capacity {max_top_logprobs_len}. "
+                        "Lower top_logprobs_num or increase the metadata buffer."
+                    )
+                self.output_top_logprobs_val[req.metadata_buffer_index][
+                    : len(req.logprob.output_top_logprobs_val[0])
+                ] = torch.tensor(
+                    req.logprob.output_top_logprobs_val[0],
+                    dtype=torch.float32,
+                    device="cpu",
+                )
+            if req.logprob.output_top_logprobs_idx:  # not none or empty list
+                self.output_top_logprobs_idx[req.metadata_buffer_index][
+                    : len(req.logprob.output_top_logprobs_idx[0])
+                ] = torch.tensor(
+                    req.logprob.output_top_logprobs_idx[0],
+                    dtype=torch.int32,
+                    device="cpu",
+                )
+        if req.return_sampling_mask:
+            # Prefill streams a request only once its KV transfer ends or it aborts,
+            # so the first token's row is the only one queued here.
+            chunk = req.sampling_mask_rows.view()
+            mask_len = len(chunk.token_ids)
+            self.output_token_sampling_mask_len[req.metadata_buffer_index][0] = mask_len
+            self.output_token_sampling_mask_idx[
+                req.metadata_buffer_index, :mask_len
+            ].copy_(torch.from_numpy(chunk.token_ids))
+            self.output_token_sampling_logprobs[
+                req.metadata_buffer_index, : len(chunk.logprobs)
+            ].copy_(torch.from_numpy(chunk.logprobs))
+        # For PD + spec decode
+        if req.hidden_states_tensor is not None:
+            # speculative_eagle_topk should not be greater than 16 currently
+            topk = req.output_topk_p.size(0)
+
+            self.output_topk_p[req.metadata_buffer_index, :topk].copy_(
+                req.output_topk_p
+            )
+            self.output_topk_index[req.metadata_buffer_index, :topk].copy_(
+                req.output_topk_index
+            )
+            self.output_hidden_states[req.metadata_buffer_index].copy_(
+                req.hidden_states_tensor
+            )
+            if self.output_dsa_topk_indices is not None:
+                dsa_topk_indices = req.output_dsa_topk_indices
+                if dsa_topk_indices is not None:
+                    self.output_dsa_topk_indices[req.metadata_buffer_index].copy_(
+                        dsa_topk_indices
+                    )
+                else:
+                    self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
+        # Store bootstrap_room for validation on decode side
+        self.bootstrap_room[req.metadata_buffer_index, 0] = (
+            req.bootstrap_room if req.bootstrap_room is not None else 0
+        )
+
+    def ensure_pd_hidden_pool(
+        self,
+        *,
+        size: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        device: str = "cpu",
+    ) -> PDHiddenRowPool:
+        if self.pd_hidden_pool is None:
+            self.pd_hidden_pool = PDHiddenRowPool(
+                size=size,
+                hidden_size=hidden_size,
+                dtype=dtype,
+                device=device,
+            )
+        elif self.pd_hidden_pool.hidden_size != int(hidden_size):
+            raise ValueError(
+                "PD hidden pool hidden_size mismatch: "
+                f"existing={self.pd_hidden_pool.hidden_size}, "
+                f"requested={hidden_size}"
+            )
+        return self.pd_hidden_pool
+
+    def get_pd_hidden_state_buf_infos(self):
+        if self.pd_hidden_pool is None:
+            return [], [], []
+        return self.pd_hidden_pool.get_state_buf_infos()
+
+
+#########################
+# Transfer Backend
+#########################
+
+
+class DisaggMetadataConfig(msgspec.Struct, frozen=True):
+    hidden_size: int
+    hidden_states_dtype: torch.dtype
+    metadata_buffer_kwargs: dict
+
+
+def resolve_disagg_metadata_config(
+    *,
+    hidden_size: int,
+    hidden_states_dtype: torch.dtype,
+    disaggregation_mode: DisaggregationMode,
+    transfer_backend: TransferBackend,
+    spec_algorithm: Any,
+    model_config: Any,
+    server_args: Any,
+    model_runner: Any,
+    pp_rank: int,
+    pp_size: int,
+    gpu_id: int,
+    max_prefill_tokens: int,
+) -> DisaggMetadataConfig:
+    from hcu_sglang.speculative_disaggregation import (
+        resolve_disagg_metadata_config as resolve_dspark_metadata_config,
+    )
+
+    hidden_state_config = resolve_dspark_metadata_config(
+        disaggregation_mode=disaggregation_mode,
+        transfer_backend=transfer_backend,
+        spec_algorithm=spec_algorithm,
+        model_config=model_config,
+        server_args=server_args,
+        model_runner=model_runner,
+        pp_rank=pp_rank,
+        pp_size=pp_size,
+        gpu_id=gpu_id,
+        max_prefill_tokens=max_prefill_tokens,
+    )
+    if hidden_state_config.enabled:
+        hidden_size = hidden_state_config.hidden_size
+        hidden_states_dtype = hidden_state_config.hidden_states_dtype
+
+    return DisaggMetadataConfig(
+        hidden_size=hidden_size,
+        hidden_states_dtype=hidden_states_dtype,
+        metadata_buffer_kwargs=hidden_state_config.metadata_buffer_kwargs(),
+    )
+
+
+def unpack_state_types(data: bytes):
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    if not data:
+        return []
+    return [StateType(value) for value in data.decode("ascii").split(",") if value]
+
+
+#########################
+# Misc
+#########################
+
+
+def split_kv_infos(values: List[int]) -> Tuple[List[int], List[int]]:
+    """Split a [K_0..K_n, V_0..V_n] list into its K and V halves."""
+    mid = len(values) // 2
+    return list(values[:mid]), list(values[mid:])
+
+
+def normalize_mha_mtp_kv_infos(
+    main_values: List[int],
+    draft_values: Optional[List[int]],
+) -> List[int]:
+    """Fold draft KV infos into each K/V half: [K_main, K_draft, V_main, V_draft].
+
+    The non-MLA transfer path separates K from V by halving the pointer list.
+    Appending the draft pool at the tail would move that split point off the
+    K/V boundary and shift every V pointer by the draft entry count, so the
+    draft entries have to be folded into each half instead. This is the layout
+    KVArgs documents for total_main_kv_layers and friends.
+    """
+    if not draft_values:
+        return list(main_values)
+    main_k, main_v = split_kv_infos(main_values)
+    draft_k, draft_v = split_kv_infos(draft_values)
+    return main_k + draft_k + main_v + draft_v
+
+
+def normalize_plain_mha_draft_args(kv_args, *, is_mla_backend, num_hidden_layers):
+    """Normalize plain MHA only; mapped hybrid/MLA keep appended draft entries."""
+    draft_entries = getattr(kv_args, "num_draft_entries", 0)
+    if not draft_entries or is_mla_backend or getattr(kv_args, "kv_layer_ids", None):
+        return False
+    main_entries = len(kv_args.kv_data_ptrs) - draft_entries
+    if main_entries <= 0 or main_entries % 2 or draft_entries % 2:
+        raise ValueError("Plain MHA target/draft entries must each contain K/V halves")
+    for name in ("kv_data_ptrs", "kv_data_lens", "kv_item_lens", "kv_data_mem_kinds"):
+        values = getattr(kv_args, name, None)
+        if values is None or len(values) == 0:
+            continue
+        if len(values) != main_entries + draft_entries:
+            raise ValueError(f"MHA pointer-parallel metadata length mismatch: {name}")
+        setattr(
+            kv_args,
+            name,
+            normalize_mha_mtp_kv_infos(values[:main_entries], values[main_entries:]),
+        )
+    kv_args.total_main_kv_layers = num_hidden_layers
+    kv_args.total_draft_kv_layers = draft_entries // 2
+    kv_args.prefill_main_start_layer = (
+        getattr(kv_args, "prefill_start_layer", None) or 0
+    )
+    kv_args.prefill_main_end_layer = (
+        kv_args.prefill_main_start_layer + main_entries // 2
+    )
+    kv_args.prefill_draft_start_layer = 0
+    kv_args.prefill_draft_end_layer = draft_entries // 2
+    return True
+
+
+def build_kv_layer_ids(
+    *,
+    token_to_kv_pool,
+    draft_token_to_kv_pool,
+    num_draft_entries: int,
+    num_hidden_layers: int,
+    storage=None,
+) -> List[int]:
+    """Return a global layer id for every target and draft KV entry."""
+    if storage is not None:
+        return _NATIVE.build_kv_layer_ids(
+            token_to_kv_pool=token_to_kv_pool,
+            draft_token_to_kv_pool=draft_token_to_kv_pool,
+            num_draft_entries=num_draft_entries, num_hidden_layers=num_hidden_layers,
+            storage=storage,
+        )
+    if not hasattr(token_to_kv_pool, "get_kv_layer_ids"):
+        return []
+    layer_ids = token_to_kv_pool.get_kv_layer_ids()
+    if not layer_ids:
+        return []
+    num_target_entries = len(token_to_kv_pool.get_contiguous_buf_infos()[0])
+    if len(layer_ids) == num_target_entries:
+        target_layer_ids = layer_ids
+    elif len(layer_ids) * 2 == num_target_entries:
+        target_layer_ids = layer_ids * 2
+    else:
+        return []
+    if draft_token_to_kv_pool is None:
+        return target_layer_ids
+
+    draft_ids = _draft_entry_layer_ids(
+        pool=draft_token_to_kv_pool, num_entries=num_draft_entries
+    )
+    band_index = {lid: i for i, lid in enumerate(dict.fromkeys(draft_ids))}
+    return target_layer_ids + [num_hidden_layers + band_index[lid] for lid in draft_ids]
+
+
+def _remap_draft_layer_ids(layer_ids: List[int], num_hidden_layers: int) -> List[int]:
+    """Reserve a non-overlapping layer-id band for draft-only state entries."""
+    band_index = {layer_id: i for i, layer_id in enumerate(dict.fromkeys(layer_ids))}
+    return [num_hidden_layers + band_index[layer_id] for layer_id in layer_ids]
+
+
+def _draft_entry_layer_ids(*, pool, num_entries: int) -> List[int]:
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    if isinstance(pool, HybridLinearKVPool) or getattr(
+        pool, "is_hcu_glm5_next_pool", False
+    ):
+        ids = pool.get_kv_layer_ids()
+    else:
+        # Pools register k0..k(L-1) then v0..v(L-1), so ids repeat once per
+        # group; derive the group count rather than assuming MHA vs MLA.
+        if pool.layer_num <= 0 or num_entries % pool.layer_num != 0:
+            raise RuntimeError(
+                "Draft KV buffers must register a whole number of per-layer "
+                f"groups: entries={num_entries}, layers={pool.layer_num}"
+            )
+        ids = list(range(pool.layer_num)) * (num_entries // pool.layer_num)
+    if len(ids) != num_entries:
+        raise RuntimeError(
+            "Draft KV layer ids must cover every registered entry: "
+            f"ids={len(ids)}, entries={num_entries}"
+        )
+    return ids
+
+
+def append_state_component(
+    kv_args: KVArgs,
+    state_type: StateType,
+    data_ptrs: List[int],
+    data_lens: List[int],
+    item_lens: List[int],
+    dim_per_tensor: Optional[List[int]] = None,
+    conv_shard_groups: Optional[List[Optional[List[int]]]] = None,
+    slice_outer_counts: Optional[List[int]] = None,
+    layer_ids: Optional[List[int]] = None,
+    sub_pool: str | None = None,
+    wire_key: str | None = None,
+    *,
+    data_format: str = "",
+) -> None:
+    if sub_pool is not None or wire_key is not None or hasattr(kv_args, "state_sub_pools"):
+        return _NATIVE.append_state_component(
+            kv_args, state_type, data_ptrs, data_lens, item_lens,
+            dim_per_tensor, conv_shard_groups, slice_outer_counts, layer_ids,
+            sub_pool=sub_pool, wire_key=wire_key,
+        )
+    kv_args.state_types.append(state_type)
+    kv_args.state_data_ptrs.append(data_ptrs)
+    kv_args.state_data_lens.append(data_lens)
+    kv_args.state_item_lens.append(item_lens)
+    kv_args.state_data_formats.append(data_format)
+    kv_args.state_dim_per_tensor.append(dim_per_tensor or [])
+    kv_args.state_conv_shard_groups.append(conv_shard_groups or [])
+    kv_args.state_slice_outer_counts.append(slice_outer_counts or [])
+    kv_args.state_layer_ids.append(layer_ids or [])
+
+
+def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
+    if hasattr(pool, "full_kv_pool") and getattr(pool, "use_dsa", False):
+        pool = pool.full_kv_pool
+    if not pool.kpool_use_compress:
+        return []
+
+    pool_size = int(pool.index_kpool)
+    tail_size = pool_size + int(getattr(pool, "tail_extra_slots", 0))
+    if pool_size <= 1 or tail_size < pool_size:
+        raise ValueError(
+            "DSA kpool-compress requires pool_size > 1 and "
+            f"tail_size >= pool_size, got pool_size={pool_size}, "
+            f"tail_size={tail_size}"
+        )
+
+    n_valid = int(seq_len) % pool_size
+    if n_valid == 0:
+        return []
+    start_phys = (int(seq_len) - n_valid) % tail_size
+    first_n = min(n_valid, tail_size - start_phys)
+    second_n = n_valid - first_n
+    return [
+        int(req_pool_idx),
+        start_phys,
+        first_n,
+        0,
+        second_n,
+        tail_size,
+    ]
+
+
+def setup_state_kv_args(
+    kv_args: KVArgs,
+    token_to_kv_pool,
+    draft_token_to_kv_pool=None,
+    total_kv_layers: int = None,
+    req_to_token_pool=None,
+    pd_hidden_pool: Optional[PDHiddenRowPool] = None,
+) -> None:
+    from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+    from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import (
+        DSATokenToKVPool,
+        HybridLinearKVPool,
+        MHATokenToKVPool,
+        MHATokenToKVPoolMXFP8,
+        MiniMaxSparseKVPool,
+    )
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    kv_args.state_types = []
+    kv_args.state_data_ptrs = []
+    kv_args.state_data_lens = []
+    kv_args.state_item_lens = []
+    kv_args.state_data_formats = []
+    kv_args.state_dim_per_tensor = []
+    kv_args.state_slice_outer_counts = []
+    kv_args.state_layer_ids = []
+    kv_args.is_hybrid_mla_backend = False
+    kv_args.hcu_kda_state_sharded = False
+    kv_args.state_conv_shard_groups = []
+
+    from hcu_sglang.disagg.glm5_next import append_hcu_dsa_state
+
+    kv_args.swa_kv_cache_layout = None
+    # V4's KVCache is organized by compression-ratio buckets rather than by layer.
+    kv_args.mla_compression_ratios = (
+        list(token_to_kv_pool.compression_ratios)
+        if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        else None
+    )
+
+    def append_dsa_tail(pool) -> None:
+        if not pool.kpool_use_compress:
+            return
+        tail_ptrs, tail_lens, tail_item_lens = pool.get_compress_tail_buf_infos()
+        if tail_ptrs:
+            append_state_component(
+                kv_args,
+                StateType.DSA_TAIL,
+                tail_ptrs,
+                tail_lens,
+                tail_item_lens,
+            )
+
+    if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
+        append_state_component(
+            kv_args,
+            StateType.BLOCK_SCALE,
+            *token_to_kv_pool.get_kv_scale_buf_infos(),
+        )
+
+    if isinstance(token_to_kv_pool, MiniMaxSparseKVPool):
+        if token_to_kv_pool.index_kv_pool is not None:
+            raise NotImplementedError(
+                "PD disaggregation for MiniMax sparse layers with index value "
+                "(index_kv_pool) is not yet supported; only K-only sparse layers are."
+            )
+        if token_to_kv_pool.index_k_pool is not None:
+            dp, dl, il = token_to_kv_pool.get_index_k_state_buf_infos()
+            append_state_component(kv_args, StateType.MINIMAX_INDEX_K, dp, dl, il)
+        append_state_component(
+            kv_args,
+            StateType.MINIMAX_DENSE_KV,
+            *token_to_kv_pool.get_dense_kv_state_buf_infos(),
+        )
+    elif hasattr(token_to_kv_pool, "get_state_buf_infos"):
+        data_ptrs, data_lens, item_lens = token_to_kv_pool.get_state_buf_infos()
+
+        # DeepSeekV4TokenToKVPool inherits BaseSWAKVPool; its heterogeneous
+        # state list is described per-entry via get_state_buf_infos.
+        if isinstance(token_to_kv_pool, BaseSWAKVPool):
+            # Request-window-only targets expose no page-addressed SWA component.
+            if data_ptrs or getattr(token_to_kv_pool, "request_window", None) is None:
+                append_state_component(
+                    kv_args, StateType.SWA, data_ptrs, data_lens, item_lens
+                )
+            if isinstance(token_to_kv_pool, SWAKVPool) and isinstance(
+                token_to_kv_pool.swa_kv_pool, MHATokenToKVPool
+            ):
+                kv_args.swa_kv_cache_layout = (
+                    token_to_kv_pool.swa_kv_pool.kv_cache_layout
+                )
+            # MXFP8 KV: each sub-pool's block scales ride as their own component
+            # so they inherit the index payload of the KV they describe.
+            # Only the concrete SWAKVPool owns a full sub-pool; other
+            # BaseSWAKVPool implementations describe their state per entry.
+            if isinstance(token_to_kv_pool, SWAKVPool):
+                # Global and SWA caches may use different dtypes.
+                for pool, state_type in (
+                    (token_to_kv_pool.full_kv_pool, StateType.BLOCK_SCALE),
+                    (token_to_kv_pool.swa_kv_pool, StateType.BLOCK_SCALE_SWA),
+                ):
+                    if isinstance(pool, MHATokenToKVPoolMXFP8):
+                        append_state_component(
+                            kv_args, state_type, *pool.get_kv_scale_buf_infos()
+                        )
+            # unified_kv: the SWA ring lives in the unified buffers (no separate
+            # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
+            if getattr(token_to_kv_pool, "_unified_kv", False) and hasattr(
+                token_to_kv_pool, "get_unified_swa_ring_buf_infos"
+            ):
+                ring_ptrs, ring_lens, ring_item_lens = (
+                    token_to_kv_pool.get_unified_swa_ring_buf_infos()
+                )
+                if ring_ptrs:
+                    append_state_component(
+                        kv_args,
+                        StateType.SWA_RING,
+                        ring_ptrs,
+                        ring_lens,
+                        ring_item_lens,
+                    )
+            if hasattr(token_to_kv_pool, "get_request_state_buf_infos"):
+                c128_ptrs, c128_lens, c128_item_lens = (
+                    token_to_kv_pool.get_request_state_buf_infos()
+                )
+                if c128_ptrs:
+                    append_state_component(
+                        kv_args,
+                        StateType.DSV4_REQUEST_STATE,
+                        c128_ptrs,
+                        c128_lens,
+                        c128_item_lens,
+                    )
+            window = getattr(token_to_kv_pool, "request_window", None)
+            if window is not None:
+                from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import window_transfer_buf_infos
+
+                append_state_component(
+                    kv_args, StateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
+                    data_format=f"dsv41_swa_window_v1/{window.capacity}/{window.state.kv_layout.value}",
+                )
+        elif isinstance(token_to_kv_pool, HybridLinearKVPool):
+            kv_args.hcu_kda_state_sharded = getattr(token_to_kv_pool.mamba_pool, "use_hcu_kda", False)
+            dim = (
+                token_to_kv_pool.get_state_dim_per_tensor()
+                if hasattr(token_to_kv_pool, "get_state_dim_per_tensor")
+                else None
+            )
+            kv_args.is_hybrid_mla_backend = is_mla_backend(
+                token_to_kv_pool.full_kv_pool
+            )
+            conv_shard_groups = (
+                token_to_kv_pool.get_state_conv_shard_groups()
+                if hasattr(token_to_kv_pool, "get_state_conv_shard_groups")
+                else None
+            )
+            slice_outer_counts = (
+                token_to_kv_pool.get_state_slice_outer_counts()
+                if hasattr(token_to_kv_pool, "get_state_slice_outer_counts")
+                else None
+            )
+            # Global layer ids let the sender pair src/dst entries when the
+            # prefill PP stage registers only its own subset of mamba layers.
+            layer_ids = token_to_kv_pool.get_state_layer_ids()
+            append_state_component(
+                kv_args,
+                StateType.MAMBA,
+                data_ptrs,
+                data_lens,
+                item_lens,
+                dim,
+                conv_shard_groups,
+                slice_outer_counts,
+                layer_ids,
+            )
+            # Hybrid DSA pools keep their index cache and kpool tail in the
+            # full-attention sub-pool rather than in the Mamba state above.
+            if getattr(token_to_kv_pool, "_hcu_glm5_cache", False) and getattr(
+                token_to_kv_pool, "use_dsa", False
+            ):
+                append_hcu_dsa_state(
+                    kv_args, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+                )
+            elif getattr(token_to_kv_pool, "use_dsa", False):
+                dsa_pool = token_to_kv_pool.full_kv_pool
+                dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                append_state_component(
+                    kv_args,
+                    StateType.DSA,
+                    dsa_ptrs,
+                    dsa_lens,
+                    dsa_item_lens,
+                )
+                append_dsa_tail(dsa_pool)
+            if isinstance(token_to_kv_pool, QSATokenToKVPool):
+                qsa_ptrs, qsa_lens, qsa_item_lens = (
+                    token_to_kv_pool.get_qsa_pending_state_buf_infos()
+                )
+                qsa_layer_ids = token_to_kv_pool.get_qsa_pending_state_layer_ids()
+                compressed_ptrs, compressed_lens, compressed_item_lens = (
+                    token_to_kv_pool.get_qsa_compressed_state_buf_infos()
+                )
+                compressed_layer_ids = (
+                    token_to_kv_pool.get_qsa_compressed_state_layer_ids()
+                )
+                if isinstance(draft_token_to_kv_pool, QSATokenToKVPool):
+                    if total_kv_layers is None:
+                        raise ValueError(
+                            "QSA draft state transfer requires total_kv_layers"
+                        )
+                    draft_ptrs, draft_lens, draft_item_lens = (
+                        draft_token_to_kv_pool.get_qsa_pending_state_buf_infos()
+                    )
+                    draft_layer_ids = _remap_draft_layer_ids(
+                        draft_token_to_kv_pool.get_qsa_pending_state_layer_ids(),
+                        total_kv_layers,
+                    )
+                    qsa_ptrs += draft_ptrs
+                    qsa_lens += draft_lens
+                    qsa_item_lens += draft_item_lens
+                    qsa_layer_ids += draft_layer_ids
+
+                    (
+                        draft_compressed_ptrs,
+                        draft_compressed_lens,
+                        draft_compressed_item_lens,
+                    ) = draft_token_to_kv_pool.get_qsa_compressed_state_buf_infos()
+                    draft_compressed_layer_ids = _remap_draft_layer_ids(
+                        draft_token_to_kv_pool.get_qsa_compressed_state_layer_ids(),
+                        total_kv_layers,
+                    )
+                    compressed_ptrs += draft_compressed_ptrs
+                    compressed_lens += draft_compressed_lens
+                    compressed_item_lens += draft_compressed_item_lens
+                    compressed_layer_ids += draft_compressed_layer_ids
+                append_state_component(
+                    kv_args,
+                    StateType.QSA_PENDING,
+                    qsa_ptrs,
+                    qsa_lens,
+                    qsa_item_lens,
+                    layer_ids=qsa_layer_ids,
+                )
+                append_state_component(
+                    kv_args,
+                    StateType.QSA_COMPRESSED,
+                    compressed_ptrs,
+                    compressed_lens,
+                    compressed_item_lens,
+                    layer_ids=compressed_layer_ids,
+                )
+        elif getattr(token_to_kv_pool, "is_hcu_glm5_next_pool", False):
+            append_hcu_dsa_state(
+                kv_args, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+            )
+        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
+            tail_ptrs, tail_lens, tail_item_lens = [], [], []
+            if isinstance(token_to_kv_pool, DSATokenToKVPool):
+                tail_ptrs, tail_lens, tail_item_lens = (
+                    token_to_kv_pool.get_compress_tail_buf_infos()
+                )
+            data_format = (
+                token_to_kv_pool.get_index_k_cache_transfer_abi()
+                if isinstance(token_to_kv_pool, DSATokenToKVPool)
+                else ""
+            )
+            has_state_layer_ids = hasattr(token_to_kv_pool, "get_state_layer_ids")
+            state_layer_ids = (
+                token_to_kv_pool.get_state_layer_ids() if has_state_layer_ids else []
+            )
+            if draft_token_to_kv_pool is not None and isinstance(
+                draft_token_to_kv_pool, DSATokenToKVPool
+            ):
+                (
+                    draft_data_ptrs,
+                    draft_data_lens,
+                    draft_item_lens,
+                ) = draft_token_to_kv_pool.get_state_buf_infos()
+                data_ptrs = data_ptrs + draft_data_ptrs
+                data_lens = data_lens + draft_data_lens
+                item_lens = item_lens + draft_item_lens
+                draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
+                    draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                )
+                tail_ptrs = tail_ptrs + draft_tail_ptrs
+                tail_lens = tail_lens + draft_tail_lens
+                tail_item_lens = tail_item_lens + draft_tail_item_lens
+                if has_state_layer_ids:
+                    if total_kv_layers is None:
+                        raise ValueError(
+                            "total_kv_layers is required for DSA draft state metadata"
+                        )
+                    state_layer_ids += [
+                        total_kv_layers + i for i in range(len(draft_data_ptrs))
+                    ]
+                draft_data_format = (
+                    draft_token_to_kv_pool.get_index_k_cache_transfer_abi()
+                )
+                if draft_data_format != data_format:
+                    raise ValueError(
+                        "Target and draft DSA index-K cache transfer ABIs differ: "
+                        f"target={data_format!r}, draft={draft_data_format!r}"
+                    )
+            if isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
+                kv_args.kv_buf_groups = (
+                    3 if token_to_kv_pool.index_head_dim is not None else 2
+                )
+                kv_args.hidden_kv_layers = total_kv_layers
+                kv_args.draft_kv_layers = (
+                    draft_token_to_kv_pool.layer_num if draft_token_to_kv_pool else 0
+                )
+            elif data_ptrs:
+                append_state_component(
+                    kv_args,
+                    StateType.DSA,
+                    data_ptrs,
+                    data_lens,
+                    item_lens,
+                    layer_ids=state_layer_ids,
+                    data_format=data_format,
+                )
+                if tail_ptrs:
+                    append_state_component(
+                        kv_args,
+                        StateType.DSA_TAIL,
+                        tail_ptrs,
+                        tail_lens,
+                        tail_item_lens,
+                    )
+
+    if is_npu() and isinstance(token_to_kv_pool, DSV4NPUTokenToKVPool):
+        from sglang.srt.disaggregation.ascend.conn import AscendStateType
+
+        c128_ptrs, c128_lens, c128_item_lens = token_to_kv_pool.get_c128_kv_buf_infos()
+        if c128_ptrs:
+            append_state_component(
+                kv_args,
+                AscendStateType.DSV4_C128,
+                c128_ptrs,
+                c128_lens,
+                c128_item_lens,
+            )
+
+        # On A5 (CYCLE cache_mode), C4 state uses request-local ring rows rather
+        # than SWA pages.  Register it separately so P and D can independently
+        # map logical positions when their local ring sizes differ.
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if is_npu_arch35():
+            c4_ptrs, c4_lens, c4_item_lens = token_to_kv_pool.get_c4_state_buf_infos()
+            if c4_ptrs:
+                append_state_component(
+                    kv_args,
+                    AscendStateType.DSV4_C4_STATE,
+                    c4_ptrs,
+                    c4_lens,
+                    c4_item_lens,
+                )
+
+    if pd_hidden_pool is not None:
+        data_ptrs, data_lens, item_lens = pd_hidden_pool.get_state_buf_infos()
+        if data_ptrs:
+            append_state_component(
+                kv_args,
+                StateType.PD_HIDDEN,
+                data_ptrs,
+                data_lens,
+                item_lens,
+            )
+
+    # DSV4 NextN shares the target allocator, so target and draft use the same
+    # local SWA indices. Keep draft buffers in a separate positional component
+    # to avoid mixing them into the target's heterogeneous state layout, while
+    # reusing the existing SWA transport dispatch on both GPU and NPU.
+    if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool) and isinstance(
+        draft_token_to_kv_pool, DeepSeekV4TokenToKVPool
+    ):
+        if not draft_token_to_kv_pool.compression_ratios or not all(
+            ratio == 0 for ratio in draft_token_to_kv_pool.compression_ratios
+        ):
+            raise RuntimeError(
+                "DSV4 draft state transfer expects SWA-only NextN layers"
+            )
+        if token_to_kv_pool._unified_kv != draft_token_to_kv_pool._unified_kv:
+            raise RuntimeError(
+                "DSV4 target and draft pools must use the same unified-KV mode"
+            )
+
+        if token_to_kv_pool._unified_kv:
+            target_geometry = (
+                token_to_kv_pool.unified_swa_window,
+                token_to_kv_pool.unified_swa_ring_size,
+                token_to_kv_pool.unified_swa_pages,
+            )
+            draft_geometry = (
+                draft_token_to_kv_pool.unified_swa_window,
+                draft_token_to_kv_pool.unified_swa_ring_size,
+                draft_token_to_kv_pool.unified_swa_pages,
+            )
+            if target_geometry != draft_geometry:
+                raise RuntimeError(
+                    "DSV4 target and draft pools must share SWA ring geometry: "
+                    f"target={target_geometry}, draft={draft_geometry}"
+                )
+            draft_ptrs, draft_lens, draft_item_lens = (
+                draft_token_to_kv_pool.get_unified_swa_ring_buf_infos()
+            )
+            draft_state_type = StateType.SWA_RING
+        else:
+            if (
+                token_to_kv_pool.full_to_swa_index_mapping
+                is not draft_token_to_kv_pool.full_to_swa_index_mapping
+            ):
+                raise RuntimeError(
+                    "DSV4 target and draft pools must share the SWA index mapping"
+                )
+            target_geometry = (
+                token_to_kv_pool.page_size,
+                token_to_kv_pool.sliding_window,
+            )
+            draft_geometry = (
+                draft_token_to_kv_pool.page_size,
+                draft_token_to_kv_pool.sliding_window,
+            )
+            draft_ring_size = draft_token_to_kv_pool.swa_req_ring_size
+            if draft_ring_size is not None:
+                request_window = token_to_kv_pool.request_window
+                target_geometry += (
+                    request_window.capacity if request_window is not None else None,
+                )
+                draft_geometry += (draft_ring_size,)
+            if target_geometry != draft_geometry:
+                raise RuntimeError(
+                    "DSV4 target and draft pools must share SWA geometry: "
+                    f"target={target_geometry}, draft={draft_geometry}"
+                )
+            draft_ptrs, draft_lens, draft_item_lens = (
+                draft_token_to_kv_pool.get_state_buf_infos()
+            )
+            draft_state_type = StateType.SWA
+
+        if draft_ptrs:
+            append_state_component(
+                kv_args,
+                draft_state_type,
+                draft_ptrs,
+                draft_lens,
+                draft_item_lens,
+            )
+        row_ptrs, row_lens, row_item_lens = (
+            draft_token_to_kv_pool.get_swa_valid_from_buf_infos()
+        )
+        if row_ptrs:
+            append_state_component(
+                kv_args, StateType.REQUEST_ROW, row_ptrs, row_lens, row_item_lens
+            )
+
+    if (
+        StateType.MAMBA not in kv_args.state_types
+        and req_to_token_pool is not None
+        and hasattr(req_to_token_pool, "get_state_buf_infos")
+    ):
+        data_ptrs, data_lens, item_lens = req_to_token_pool.get_state_buf_infos()
+        if data_ptrs:
+            dim = (
+                req_to_token_pool.get_state_dim_per_tensor()
+                if hasattr(req_to_token_pool, "get_state_dim_per_tensor")
+                else None
+            )
+            conv_shard_groups = (
+                req_to_token_pool.get_state_conv_shard_groups()
+                if hasattr(req_to_token_pool, "get_state_conv_shard_groups")
+                else None
+            )
+            slice_outer_counts = (
+                req_to_token_pool.get_state_slice_outer_counts()
+                if hasattr(req_to_token_pool, "get_state_slice_outer_counts")
+                else None
+            )
+            append_state_component(
+                kv_args,
+                StateType.MAMBA,
+                data_ptrs,
+                data_lens,
+                item_lens,
+                dim,
+                conv_shard_groups,
+                slice_outer_counts,
+            )
+
+
+def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
+    from hcu_sglang.mem_cache.cp_cache_layer_split.handshake import get_dsv41_spec_layout as describe_layout
+    return describe_layout(kv_args)
+
+
+def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
+    """The KV byte layout both PD roles must share, for pools that have more than one."""
+    from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+
+    if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
+        return token_to_kv_pool.pd_kv_layout()
+    return None
+
+
+EXTERNAL_KV_LOAD_ERR_TYPE = "ExternalKVLoadError"
+
+
+def is_external_kv_load_failure(req) -> bool:
+    from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
+    reason = req.to_finish or req.finished_reason or req.discard_output_reason
+    return (
+        isinstance(reason, FINISH_ABORT)
+        and reason.err_type == EXTERNAL_KV_LOAD_ERR_TYPE
+    )
+
+
+from sglang.srt.disaggregation import utils as _NATIVE
+from hcu_sglang.utils.detection import is_hcu as _is_hcu_device
+
+pp_sync_polls = _NATIVE.pp_sync_polls
+poll_and_all_reduce_pp = _NATIVE.poll_and_all_reduce_pp
+poll_and_all_reduce_prefill_pp = _NATIVE.poll_and_all_reduce_prefill_pp
+get_dsa_seed_metadata_dim = _NATIVE.get_dsa_seed_metadata_dim
+get_qsa_pending_state_indices = _NATIVE.get_qsa_pending_state_indices
+if hasattr(_NATIVE, "DisaggregationMode"):
+    DisaggregationMode = _NATIVE.DisaggregationMode
+else:
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+unified_memory_disagg_move_gate = getattr(_NATIVE, "unified_memory_disagg_move_gate", None)
+_poll_with_failure_injection = _NATIVE._poll_with_failure_injection
+_poll_with_failure_injection_pp = _NATIVE._poll_with_failure_injection_pp
+_is_fake_transfer = _NATIVE._is_fake_transfer
+_apply_metadata_gate = _NATIVE._apply_metadata_gate
+_all_reduce_polls = _NATIVE._all_reduce_polls
+poll_and_all_reduce = _NATIVE.poll_and_all_reduce
+poll_and_all_reduce_attn_cp_tp_group = _NATIVE.poll_and_all_reduce_attn_cp_tp_group
+poll_and_all_reduce_with_staging = _NATIVE.poll_and_all_reduce_with_staging
+ReqToMetadataIdxAllocator = _NATIVE.ReqToMetadataIdxAllocator
+TransferBackend = _NATIVE.TransferBackend
+KVClassType = _NATIVE.KVClassType
+get_kv_class = _NATIVE.get_kv_class
+_get_cp_rank_page_bounds = _NATIVE._get_cp_rank_page_bounds
+filter_kv_indices_for_cp_rank = _NATIVE.filter_kv_indices_for_cp_rank
+is_mla_backend = _NATIVE.is_mla_backend
+should_send_replicated_state = _NATIVE.should_send_replicated_state
+compute_mamba_state_slice_blocks = _NATIVE.compute_mamba_state_slice_blocks
+compute_mamba_state_slice_byte_blocks = _NATIVE.compute_mamba_state_slice_byte_blocks
+is_elided_entry = _NATIVE.is_elided_entry
+build_transfer_entry_pairs = _NATIVE.build_transfer_entry_pairs
+resolve_dcp_dst_entry_indices = _NATIVE.resolve_dcp_dst_entry_indices
+build_staging_slot_metadata = _NATIVE.build_staging_slot_metadata
+slice_dsa_tail_dst_ptrs_for_pp = _NATIVE.slice_dsa_tail_dst_ptrs_for_pp
+build_dsa_tail_transfer_blocks = _NATIVE.build_dsa_tail_transfer_blocks
+get_kv_transfer_buf_infos = _NATIVE.get_kv_transfer_buf_infos
+prepare_abort = _NATIVE.prepare_abort
+is_unadmitted_reject = _NATIVE.is_unadmitted_reject
+is_aborted = _NATIVE.is_aborted
+
+
+_SOURCE_SETUP_STATE_KV_ARGS = setup_state_kv_args
+
+
+def setup_state_kv_args(*args, **kwargs):
+    from sglang.srt.disaggregation.utils import setup_state_kv_args as current
+
+    return current(*args, **kwargs)
+
+
+def register_hooks():
+    if not _is_hcu_device():
+        return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    _NATIVE.PDHiddenRowPool = PDHiddenRowPool
+    _NATIVE.PDHiddenTransferPlan = PDHiddenTransferPlan
+    HookRegistry.register("sglang.srt.disaggregation.utils.MetadataBuffers", MetadataBuffers, HookType.REPLACE)
+    _NATIVE.DisaggMetadataConfig = DisaggMetadataConfig
+    _NATIVE.resolve_disagg_metadata_config = resolve_disagg_metadata_config
+    HookRegistry.register("sglang.srt.disaggregation.utils.get_kv_class", get_kv_class, HookType.REPLACE)
+    _NATIVE.pack_state_types = pack_state_types
+    _NATIVE.unpack_state_types = unpack_state_types
+    _NATIVE.resolve_state_component_dst_index = resolve_state_component_dst_index
+    _NATIVE.split_kv_infos = split_kv_infos
+    _NATIVE.normalize_mha_mtp_kv_infos = normalize_mha_mtp_kv_infos
+    _NATIVE.normalize_plain_mha_draft_args = normalize_plain_mha_draft_args
+    HookRegistry.register("sglang.srt.disaggregation.utils.build_kv_layer_ids", build_kv_layer_ids, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.utils._remap_draft_layer_ids", _remap_draft_layer_ids, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.utils._draft_entry_layer_ids", _draft_entry_layer_ids, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.utils.append_state_component", append_state_component, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.utils.get_dsa_tail_state_indices", get_dsa_tail_state_indices, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.utils.setup_state_kv_args", _SOURCE_SETUP_STATE_KV_ARGS, HookType.REPLACE)
+    _NATIVE.get_pd_kv_layout = get_pd_kv_layout
+    _NATIVE.is_external_kv_load_failure = is_external_kv_load_failure
+    _NATIVE.EXTERNAL_KV_LOAD_ERR_TYPE = EXTERNAL_KV_LOAD_ERR_TYPE

@@ -1,0 +1,24 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+version: 1
+name: qwen3-27b
+
+match:
+  model_type: qwen3_5
+  text_model_type: qwen3_5_text
+  dtype: bfloat16
+  qwen_27b_format: [bf16, channel_fp8, channel_int8]
+
+auto:
+  SGLANG_KV_LAYOUT_HCU_FA:
+    when:
+      attention_backend: fa3
+      prefill_attention_backend: null
+      decode_attention_backend: null
+      disaggregation_mode: [null, "null"]
+    value: "1"
+
+env:
+  SGLANG_USE_CAUSAL_CONV1D: "1"
+  SGLANG_USE_AITER_LINEAR_ATTN: "1"
