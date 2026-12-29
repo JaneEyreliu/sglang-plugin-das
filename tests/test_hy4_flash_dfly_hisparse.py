@@ -15,6 +15,59 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class HisparseSpecOverlayContractTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("HCU_TEST_HISPARSE_VICTIM") == "1", "requires gfx936")
+    def test_commit_victim_rotation(self):
+        for hot in (2048, 4096):
+            with self.subTest(hot=hot):
+                self._check_rotation(hot)
+        self._check_rotation(4096, offset=2)
+        self._check_rotation(4096, reuse=True)
+
+    def _check_rotation(self, hot, offset=0, reuse=False):
+        import torch
+        from hcu_sglang.layers.attention.hisparse import _spec_module
+
+        self.assertTrue(torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"))
+        device = "cuda"
+        k, page, steps = 2048, 64, 7
+        cap = steps * k - hot
+        end = hot + k * steps
+        host = torch.arange(end * 164 + offset, dtype=torch.int32).pin_memory()[offset:].view(end, 164)
+        kv = torch.empty((hot + page + cap, 164), dtype=torch.int32, device=device)
+        src = torch.arange(end, device=device).view(1, -1)
+        extra = torch.arange(hot + page, device=device, dtype=torch.int32)
+        tokens = extra.clone().view(1, -1)
+        tokens[:, hot:] = -1
+        locs = extra.clone().view(1, -1)
+        kv[:hot].copy_(host[:hot])
+        cache = torch.full((1, 2, 2 * hot), -1, device=device, dtype=torch.int64)
+        policy = torch.zeros((2, hot), device=device, dtype=torch.int32)
+        scratch = torch.arange(hot + page, hot + page + cap, device=device, dtype=torch.int32).view(1, -1)
+        state = torch.zeros((2, (8 if reuse else 5) * steps * k), device=device, dtype=torch.int32)
+        rid = torch.zeros(1, device=device, dtype=torch.int64)
+        lens = torch.full((steps,), end, device=device, dtype=torch.int32)
+        real = torch.ones(1, device=device, dtype=torch.int32)
+        empty = torch.empty(0)
+        out = torch.empty((1, steps, k), device=device, dtype=torch.int32)
+        module = _spec_module((656, 64, k, hot, steps, False), reuse=reuse)
+        for start, width in [(0, 0), (7, 0), (9, 0), (hot, 512), (0, 0), (hot, k)]:
+            top = (torch.arange(steps)[:, None] * width + torch.arange(k) + start).int()
+            top = top.unsqueeze(0).to(device)
+            module.load_cache_to_device_buffer_spec(
+                top, tokens, src, locs, host, kv, out, rid, lens, cache, policy,
+                scratch, state, real, page, empty, empty, empty,
+            )
+            self.assertTrue(((out >= 0) & (out < kv.size(0))).all().item())
+            self.assertTrue(torch.equal(kv[out.long()], host[top.cpu().long()].to(device)))
+            hot_data = host[tokens[:, :hot].cpu().long()].to(device)
+            self.assertTrue(torch.equal(kv[locs[:, :hot].long()], hot_data))
+            pool = torch.cat((locs, scratch), dim=1).flatten()
+            self.assertTrue(torch.equal(pool.sort().values, torch.arange(kv.size(0), device=device)))
+            if width == 512 and hot == 4096:
+                self.assertTrue(torch.isin(top[:, -2:], tokens[:, :hot]).all().item())
+            if width == k:
+                self.assertGreater(state[0, 0].item(), cap)
+
     def test_hisparse_spec_overlay_uses_device_accessible_ptr_and_rocm_shfl(self):
         src = (
             ROOT / "hcu_sglang/jit_overlay/csrc/kvcacheio/hisparse_spec.cuh"

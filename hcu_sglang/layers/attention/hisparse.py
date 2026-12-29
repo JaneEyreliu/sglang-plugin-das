@@ -217,7 +217,7 @@ def _spec_source():
 
 
 @lru_cache(maxsize=None)
-def _spec_module(cache_args):
+def _spec_module(cache_args, reuse=False):
     from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
     item_size_bytes, block_size, num_top_k, hot_buffer_size, num_steps, record_miss_plan = cache_args
@@ -230,10 +230,23 @@ def _spec_module(cache_args):
         record_miss_plan,
         is_arch_support_pdl(),
     )
+    flags = []
+    if os.getenv("HCU_HISPARSE_VECTOR_GATHER") == "1":
+        flags.append("-DHCU_HISPARSE_VECTOR_GATHER")
+    if reuse:
+        flags.append("-DHCU_HISPARSE_REUSE")
+    name = "hcu_hisparse_spec"
+    overlap = reuse and os.getenv("HCU_HISPARSE_IO_OVERLAP") == "1"
+    if overlap:
+        flags.append("-DHCU_HISPARSE_IO_OVERLAP")
+        name += "_overlap_v2"
+    elif flags:
+        name += "_reuse" if reuse else "_vector"
     return load_jit(
-        "hcu_hisparse_spec",
+        name,
         *template_args,
         cuda_files=[str(_spec_source())],
+        extra_cuda_cflags=flags,
         cuda_wrappers=[
             (
                 "load_cache_to_device_buffer_spec",
@@ -355,14 +368,11 @@ def around_load_cache_to_device_buffer_spec_mla(
         empty = torch.empty(0)
         miss_src = miss_dst = miss_count = empty
 
-    module = _jit_spec_module(
-        item_size_bytes,
-        _GATHER_BLOCK_SIZE,
-        num_top_k,
-        hot_buffer_size,
-        num_steps,
-        record_miss_plan,
-    )
+    args = (item_size_bytes, _GATHER_BLOCK_SIZE, num_top_k, hot_buffer_size, num_steps, record_miss_plan)
+    if getattr(state.cache_policy, "_hcu_reuse", False) and num_steps == 7:
+        module = _spec_module(args, reuse=True)
+    else:
+        module = _jit_spec_module(*args)
     module.load_cache_to_device_buffer_spec(
         top_k_tokens,
         device_buffer_tokens,
@@ -600,6 +610,8 @@ def around_spec_swap_manager_init(original, self, coordinator, *, num_draft_toke
         self.NUM_COUNTERS_PER_REQUEST * max_num_req_slots,
         self.NUM_METADATA_VALUES_PER_OCCURRENCE * workspace_capacity,
     )
+    if os.getenv("HCU_HISPARSE_IO_OVERLAP") == "1" and os.getenv("HCU_HISPARSE_REUSE") == "1":
+        metadata_width = max(metadata_width, 8 * workspace_capacity)
     self._scratch_state = torch.full(
         (max_num_req_slots + 1, metadata_width),
         -1,
@@ -621,6 +633,15 @@ def around_spec_swap_manager_init(original, self, coordinator, *, num_draft_toke
         )
         for layer_id in range(layer_num)
     )
+    if (
+        os.getenv("HCU_HISPARSE_REUSE") == "1"
+        and layer_num == 42
+        and coordinator.device_buffer_size == 4096
+        and coordinator.top_k == 2048
+        and num_draft_tokens == 7
+    ):
+        for layer_id in (17, 25, 29, 33):
+            self.states[layer_id].cache_policy._hcu_reuse = True
     tokens = torch.arange(
         coordinator.device_buffer_size,
         dtype=torch.int64,
