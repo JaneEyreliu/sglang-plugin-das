@@ -6109,3 +6109,141 @@ NCCL=1，独立 where 索引修复保留；该提交不强制使用 Gloo。完�
 本次检查包括 `python3 ci/l0_gate.py`、CP/DP 配置及图状态恢复等 7 项定向测试。WSL CPU 环境运行 `test_hy*` 时，原基线 130 项中 33 项报错、30 项跳过，整合后 141 项中 36 项报错、30 项跳过。原报错项仍在，新增 3 项涉及 Triton、SGLang 和 orjson 导入，需在配套环境复核。
 
 在部署容器的独立临时目录使用本次整合源码和配套 adapter 复核，`tests/test_hy4_flash_dfly_hisparse.py` 的 10 项单测全部通过。未重跑模型冒烟、精度、六档压测或真实多卡 Graph。此前长上下文压测存在 KV 传输失败和空输出被计入完成数的问题，不能据此确认性能或容量收益。此次不包含 Mooncake 失败恢复、压测统计修复或 SWA 常驻优化。
+
+## 2026-12-15 Mooncake 传输失败通知与源缓冲区回收
+
+SGLang 0.5.22 的 KV manager 使用 `conclude_failure` 通知同一 bootstrap room 的非 dummy 接收端。旧的 `sync_status_to_decode_endpoint` 已移除。注册缺失、页数不一致和发送失败均走当前接口并唤醒 hidden ACK 等待者。KV、state 和 hidden 发送失败共用 session 失败记录。提交状态未知时保留源缓冲区，避免仍在传输的数据被复用。
+
+在有配套 adapter 和 SGLang 的容器内执行 `python3 -m unittest discover -s tests/runtime -p pd_mooncake_failure.py -v`。故障注入覆盖失败通知、迟到事件、源资源回收和后续请求处理。该测试不验证真实网卡和 GPU KV 数据。原生 RDMA 另需核对内核驱动与 provider 的上下文接口，以及 Mooncake 编译时和运行时的 libibverbs 结构布局。
+
+## 2026-12-16 HY4-Flash HiSparse Commit 并行分配淘汰槽位
+
+在 `hcu_sglang/jit_overlay/csrc/kvcacheio/hisparse_spec.cuh` 保留 CLOCK 候选分区、近似准入、槽位交换和哈希更新。gfx936、Hot Buffer 2048、512 线程且 Scratch 未溢出时，若 Union 无法全部常驻或 Union Hit 至少为 1024，分区失败的线程通过 Wave64 ballot 和两组前缀和分配未受保护的槽位。每轮从 CLOCK 游标扫描一次，最多输出 512 个槽位。其余情况使用原有搜索。编译时定义 `HCU_HISPARSE_LEGACY_VICTIM` 并重新编译可恢复原路径。替换顺序可能变化，需复测跨步命中率。
+
+在 gfx936 配套环境执行 `HCU_TEST_HISPARSE_VICTIM=1 python3 -m unittest discover -s tests -p test_hy4_flash_dfly_hisparse.py -v`。隔离 JIT 定向测试 11 项通过，另用同一组连续输入验证 Graph 回放、重复行、跨轮换入和 Scratch 溢出。无 torch 的 WSL 环境仅能执行静态契约检查。
+
+128K 单请求连续五步的 235 份逐层快照在每次回放前恢复状态，用标记值替代 KV。新旧实现均通过 Miss、当前 Token 对应数据、Hot 与 Scratch 槽位唯一性和未降级哈希条目检查。单卡 HIP Event 每版四轮取每步中位数，Commit 合计从 11.88 ms 降到 2.07 ms，Gather 加 Commit 从 14.04 ms 降到 4.42 ms。SWA Commit 从 0.50 ms 增至 0.79 ms。对照使用相同的独立 HIP 调用封装，未替换在线插件。多请求、完整模型精度、TPOT 和长尾仍待服务验证。
+
+## 2026-12-16 HY4-Flash HiSparse 热缓存与跨步复用
+
+在 Decode 的 HiSparse 配置中保持 `top_k=2048`，将 `device_buffer_size` 从 2048 调为 4096。DFLY 的 7 行 Verify 共用 14336 个 Hot 与 Scratch 槽，Scratch 从 12288 缩至 10240。额外页和哈希等元数据需单独计量。脚本以外的部署按各自配置生效。
+
+gfx936 使用 512 线程时，4096 槽的候选分配按 64 个 Wave64 位图分块扫描，由两个 Wave 分别计算空槽和申请的前缀和。在 KV 为 656 字节、7 行每行 2048 个索引、Union 超过 4096 且 Scratch 未溢出时，Commit 优先保留末两行的并集。当前步仍处理所有行。若 Scratch 溢出则沿用原准入与直接换入路径。编译定义 `HCU_HISPARSE_SINGLE_ROW` 可仅关闭末两行策略。更改编译定义后需重新构建 JIT。恢复 2048 可使用上节的槽位分配。
+
+128K 输入、512 输出的单请求得到 79 步连续索引。跳过冷启动首步，按每步 5 次 Draft 和 12 次 DSA 分别去重，分母平均为 67254 个 Token，包含额外页命中，不含 SWA。单卡 gfx936 以 Token 标记替代 KV，按原顺序回放，检查返回值和槽位唯一性。下表取四轮各自的每步均值再取中位数，时间单位为毫秒。
+
+| Hot | 准入行数 | 每步 Miss | 命中率 | Gather | Commit |
+| --- | --- | --- | --- | --- | --- |
+| 2048 | 1 | 36936 | 45.1% | 1.533 | 1.627 |
+| 4096 | 1 | 24395 | 63.7% | 1.206 | 1.026 |
+| 4096 | 2 | 23347 | 65.3% | 1.139 | 1.172 |
+
+线上同序列长度轨迹含 SWA 的 78 次转换中，旧采样与新采样平均每步分别为 37128 和 23513 次 Miss，按 656 字节折算约 24.36 和 15.42 MB。旧采样早于并行槽位分配，拆分策略收益应使用同轨迹回放。步长为 6 的 13 次转换中 Draft 平均 Miss 从 5716 降到 34。两行方案在该样本减少了搬运，回放的 Gather 与 Commit 合计比 4096 单行多约 0.08 ms。命中率优先时可以选择两行，延迟优先时需同时测量单行。
+
+4096 双行下，将回放源从锁页 Host 替换为 HBM 后，两次 Gather 加 Commit 的均值从 2.34 ms 降至 2.00 ms。这只是数据源对照，不能直接换算为异步预取的 TPOT 收益。预取需同时统计有效覆盖和多读字节，并验证 Graph 跨流依赖、请求复用和槽位生命周期。
+
+### I/O 候选路径与验证范围
+
+在上述轨迹中，按层预测下一步的 DSA Miss，每步约 23099 次。用上一轮的全部非驻留索引预取，15371 个候选中约 5976 个会使用。限制为上轮至少三行访问后，1015 个候选中约 843 个会使用，覆盖率仅 3.6%。两组都假设预测时能获得当前驻留状态，实际提前发起时还需处理 Draft 对缓存的修改。当前未启用跨流预取。
+
+本地可在 HIP 编译时定义 `HCU_HISPARSE_VECTOR_GATHER`，默认关闭。gfx936、4096 热槽、Top-k 2048 和每项 656 字节时，Gather 用 41 个线程各搬运 16 字节，源或目的未按 16 字节对齐时回退。包含对齐判断的单卡回放四轮中位数中，Gather 从 1.106 ms 降至 0.969 ms，Commit 从 1.171 ms 变为 1.190 ms。隔离 JIT 的向量版 eager、向量版 Graph 和默认 Graph 各通过 11 项测试，覆盖整行 KV 与偏移 8 字节的源地址。
+
+线上仅启用 4096 双行缓存，未启用向量读取。128K 单请求的 Decode 侧 5 步 Verify 平均耗时从并行分配 2048 版的 123.716 ms 变为 123.185 ms，含 SWA 的 Gather 加 Commit 从 3.500 ms 降为 3.032 ms。该采样无法确定端到端 TPOT 的稳定收益。200 题 GSM8K 固定集从 197 分变为 196 分，新增错误索引为 187，索引 119 两版均错且本次截断。仅 1 题总长度超过 4096。集群实验根目录下的 `prof_1215/hot4096/D/` 保存八份 Decode trace，`prof_1215/hot4096/indices.bin` 保存索引。
+
+## 2026-12-16 HY4-Flash 向量读取与四层缓存更新
+
+本轮在 gfx936 的 1P1D、每端 8 卡、DFLY、Hot 4096 和 Scratch 10240 下进行。使用实验 Decode 脚本，先开 `HCU_HISPARSE_VECTOR_GATHER=1`，再开 `HCU_HISPARSE_REUSE=1`。环境变量在进程启动前设置，切换需重建 Graph。插件默认关闭，关闭开关可独立回退。
+
+在 HY4-Flash 42 层、7 行、每行 2048 个索引的配置中，按层初始化状态时只标记 17、25、29、33。Verify 的近似准入保留末两行。在不溢出的前提下，Commit 用一次扫描生成两组不重复的候选，先用本步未命中的槽，再用本步命中但未被末两行保护的槽。准入序号存入压缩条目的第 14 至 25 位。可准入的不同 Miss 加受保护的不同 Hit 不超过两行的 4096 个位置。Draft、可容纳整个并集和 Scratch 溢出分别沿用原路径。四层和对应的 3 次 Draft 在同一条 79 步轨迹中回放，跳过首步后每步 Miss 从约 16021 降至 15225。该数字是回放值。
+
+| 实验 | 四层 Gather μs | 四层 Commit μs | 全部 Gather + Commit ms | Verify ms |
+| --- | --- | --- | --- | --- |
+| hot4096 | 447.90 | 551.07 | 3.032 | 123.185 |
+| vec | 388.00 | 555.07 | 2.866 | 123.103 |
+| reuse | 375.26 | 388.44 | 2.702 | 122.899 |
+| io24 | 109.50 | 395.04 | 2.443 | 122.596 |
+
+集群的 `prof_1215/<实验名>/D/rank0.trace.json.gz` 含 5 个活跃 Verify 步，每步核对 47 个 Gather 和 47 个 Commit。各目录保留完整 8 个 rank。不同样本有测量波动。端到端从路由流式接口测量，单请求、随机种子 138451、输入 131072、固定生成 512、温度 0，每次使用独立前缀缓存键，检查 cached_tokens 为 0，首包 1 Token。TPOT 为首末包间隔除以 511。每版三次，不带 profiler。
+
+| 配置 | TTFT ms | TPOT ms | 总时长 s |
+| --- | --- | --- | --- |
+| hot4096 | 36336.34 / 36347.55 / 36422.00 | 19.441 / 19.405 / 19.433 | 46.271 / 46.264 / 46.352 |
+| reuse | 36382.94 / 36370.46 / 36354.29 | 19.403 / 19.391 / 19.415 | 46.298 / 46.279 / 46.276 |
+| io24 | 36332.96 / 36326.11 / 36395.46 | 19.361 / 19.412 / 19.363 | 46.226 / 46.246 / 46.290 |
+
+### 仅搬运确定的 Miss
+
+完成上述端到端测试后，增加可选的 `HCU_HISPARSE_IO_OVERLAP=1`，需同时打开四层策略。该实验将每个请求槽的共享元数据从每个索引 5 个 int32 扩到 8 个，通常多 168 KiB。Gather 每步完整写入每个出现位置的计划，只有去重后负责拷贝的线程留下有效 Host 索引和 Scratch 目的地址。Commit 的第 0 个线程块更新缓存，另 24 个线程块读取计划并搬运 KV。目标物理地址在交换前保存，后续 attention 等待同一 kernel 完成。溢出直接写入沿用第 0 块原路径。单请求的这四层 Gather 调整为 768 个线程块。没有预测下一步的 Top-k，也不跨请求持有计划。
+
+对比 16、24、32、40 个搬运块后，采用 24 个。单卡同轨迹回放中四层与对应 Draft 的 Gather 加 Commit 从 955 μs 降到 802 μs。第一次 JIT 测试暴露主机编译阶段的架构判断导致拷贝块未发射，已将主机端改为按显式开关发射并更新 JIT 名称。修正后 Graph 与 eager 各 11 项通过。运行测试可使用 `HCU_TEST_HISPARSE_VICTIM=1 HCU_HISPARSE_VECTOR_GATHER=1 HCU_HISPARSE_REUSE=1 HCU_HISPARSE_IO_OVERLAP=1 python3 -m unittest discover -s tests -p test_hy4_flash_dfly_hisparse.py -v`，Graph 为单独的捕获回放验证。
+
+io24 在第三阶段单独复测，四层 Gather 与 Commit 合计从 763.70 μs 降到 504.54 μs。初始基线到 io24 的 TPOT 中位数从 19.433 ms 降至 19.363 ms，三组共九次末包文本 SHA256 前十位均为 `56400da6d7`，平均接受长度均为 6.4。仅覆盖一个固定输入，不能推断多并发或其他请求的收益。实验启动脚本默认打开向量读取和四层策略，io24 仅在当前进程环境手动开启。重启时不传入 `HCU_HISPARSE_IO_OVERLAP` 或设为 0 可回退到 reuse。若需复现实验，使用与本轮相同的插件源码及启动参数，变更编译开关后核实八个 Decode 进程加载了对应的 JIT 库。
+
+
+## 2026-12-16 HY4 Flash DFLY 重复片段的候选回退
+
+对长随机词表输入，Target 有时连续生成同一个工具结束标签。若 DFLY 每次在首位预测另一标签，贪心校验会拒绝本轮全部草稿，仅提交 Target 的一个 token。定位时按请求比较 seed、首位草稿、首位 Target argmax 和实际提交长度。平均接受长度包含额外的 Target token。
+
+Decode 进程启动前设置 `SGLANG_HY4_DFLY_REPEAT_FALLBACK=1` 开启实验，默认关闭。只用于 Flash 的全贪心批次，排除模拟接受和 Formal。每个请求槽增加一个设备端 int32。连续三轮首位被拒且 Target 返回与 seed 相同的 token 后，下一轮用 seed 填充全部草稿位。仍执行 Draft 前向和完整 Target Verify，沿用原始接受判定与 KV 提交。仅当草稿全部通过且新 bonus 也与 seed 相同时继续，遇到分歧就退出。重新写入初始状态或切换到非全贪心批次时清零。
+
+该策略改善单 token 重复区间的推进速度，不能修复 Target 的文本退化。可运行 `python3 tests/test_hyv4_dfly.py DFlyRepeatFallback -v` 核对阈值、请求隔离、分歧回退、槽位复用和设备图回放。线上对照需使用相同的输入、生成长度和并发，核对生成内容、接受长度和 TPOT。关闭开关并重启 Decode 即恢复原路径。
+
+## 2026-12-17 HY4 Flash DFLY、短周期 NGRAM 与自适应 AR
+
+所有 TP/DP rank 启动前统一设置下表的环境变量，修改后重启。默认两项均关闭，排除 Formal 和模拟接受。两项仅控制候选预测失败后的处理。自适应校验宽度使用下节的独立开关。
+
+| DFLY 对照组 | `SGLANG_HY4_DFLY_NGRAM_FALLBACK` | `SGLANG_HY4_DFLY_AR_FALLBACK` |
+| --- | --- | --- |
+| 原生 | 0 | 0 |
+| 仅短周期候选 | 1 | 0 |
+| 仅连续拒绝后单步解码 | 0 | 1 |
+| 先短周期候选，再单步解码 | 1 | 1 |
+
+显式设置任一项后，另一项缺省为 0，忽略旧开关。两项都未设置时兼容 `SGLANG_HY4_DFLY_ADAPTIVE=1` 同时启用两个策略，否则沿用 `SGLANG_HY4_DFLY_REPEAT_FALLBACK`。启动日志的 DFLY fallback 行显示三项生效值。仅开短周期候选时跳过 AR 投票。仅开 AR 时不分配短周期历史或替换草稿。对照实验固定节点、模型、批次、输入、输出长度和预热，分别记录正常与持续零接受请求的 TPOT、吞吐和输出差异。
+
+针对贪心解码，每个请求槽保留最近五个已提交的输入 token，结合 Target bonus 识别 AAAA、ABAB、ABCABC。DFLY 首位拒绝后，下一轮优先使用匹配的短周期后缀替换草稿，保留 Draft 前向与完整 Target 校验。只将 seed 与通过校验的部分推进历史，初始状态写入与非贪心批次清空历史。
+
+连续三轮首位拒绝且没有可用的周期候选时，请求最多八步 AR。周期候选被拒后若尚未达到三轮，下一轮先重试 DFLY。AR 期间出现周期可提前重新校验。AR 只对无 HiSparse、无 grammar、无 logprob 的普通运行批生效。TP 组所有活跃请求同意才运行单 token Decode，空 rank 同步参与，混合批继续常规 Verify。AR 使用已预留 KV 的首槽，写回最后一行 hidden 与索引，输出步长为一。每轮设备投票和主机取值、AR eager 执行都有成本。框架直方图仍将 AR 步计入零草稿桶，不能单靠接受率判断加速。关闭开关并重启可恢复原策略。
+
+运行 `python3 tests/test_hyv4_dfly.py DFlyAdaptive DFlyRepeatFallback -v` 验证策略状态和候选回放。线上需对齐负载比较输出、TPOT 和实际 AR 路径。候选策略不会消除 Target 自身的重复文本。
+
+12 月 17 日原三轮后才查找周期的版本在 a12r4n15 的私有插件上验证，DP8/EP8、单机 Eager、HiSparse 关闭。第 6 条 128K 请求追加 64 个历史 token 后生成 48 个 token，与 zprobe 记录一致，接受直方图为 [3,0,0,0,0,0,7]。原始第 6 条生成 96 个 token 与 zprobe 一致，和另外一次 Target-only 在第 26 个 token 有差异。第 2 条原始请求从第二个 token 起偏离 zprobe，未复现重复。使用固定词表偏置触发三 token 循环时，八份 CPU Trace 每份均有两次 DFLY_ADAPTIVE_AR，直方图为 [5,0,0,0,0,0,3]。服务日志及采集目录为 SCNet 的 experiments/pd_fix_1215/ab_1215_hipcc/off/tier17_d.log 和同级 ar17/。以上验证调度路径，未做配对 TPOT 压测、整机 Graph 或 P/D 分离验收。
+
+## 2026-12-17 HY4-Flash DFly 自适应校验
+
+对照 [vLLM #71287](https://github.com/vllm-project/vllm/pull/71287) 的 HY4-Flash 校验用例与 [#52228](https://github.com/vllm-project/vllm/pull/52228) 的在线估计方法，在 HCU 插件中实现贪心解码路径。参考 [SGLang #44588](https://github.com/sgl-project/sglang/pull/44588) 的有效标签边界和 [#46190](https://github.com/sgl-project/sglang/pull/46190) 的动态校验设计。此版本不依赖 DFlash2 selector 或 DSpark 置信度头。
+
+所有 TP/DP 进程启动前设置 `SGLANG_HY4_DFLY_ADAPTIVE_VERIFY=1`，关闭时置 0 并重启。独立验证时将 `SGLANG_HY4_DFLY_NGRAM_FALLBACK` 与 `SGLANG_HY4_DFLY_AR_FALLBACK` 均置 0。仅用于单机 HY4-Flash Eager，关闭 HiSparse、模拟接受和老的重复候选。非贪心批次保持全宽。Graph、P/D 分离与 Formal 未接入此路径。
+
+Hidden Correction 后在各词表分片计算 FP32 最大值与 logsumexp，跨分片还原全词表 Top1 概率。以 logit(q_max) 为特征，共享斜率和逐位置偏置初值分别为 0.5 与 −0.2。只给已接受前缀和首个被拒绝的位置打标签。每 100 个有效草稿轮次按 #52228 做带阻尼和岭正则的迭代加权最小二乘更新。请求槽重用时重置预测，模型系数按进程保留。
+
+### 逐请求预算分配与全宽对照
+
+当前版本保留完整 Draft 及 Target 的张量布局，用同一组 Target 预测验证逐请求预算的效果。全宽包含一个起始 token 和六个候选。对每个请求累乘逐位置条件接受概率，跨 attention DP 收集并稳定降序排列，取整批预算内的前缀。相同分数优先靠前的请求和位置。新请求历史置信度置为 1。反馈只使用获准前缀内的已接受项及首个拒绝，零预算仍更新下一步预测。截短时，原本命中的下一候选成为本轮 bonus，提交的隐藏状态及 Top-k 跟随新的结束行。
+
+实验参数需在所有 rank 上一致。仅在自适应校验开启时读取。
+
+| 环境变量 | 默认值 | 行为 |
+| --- | --- | --- |
+| `SGLANG_HY4_DFLY_AV_BUDGET` | -1 | 非负值限制每步全批候选数，0 只提交 bonus。-1 使用成本表 |
+| `SGLANG_HY4_DFLY_AV_COSTS` | 空 | JSON 中 draft 和 verify 为按请求数、总行数从下标 1 开始的毫秒数组，0 号占位。缺表或超范围时保持全宽 |
+| `SGLANG_HY4_DFLY_AV_TRACE` | 0 | 调试时置 1，日志 DFLY_AV rows 每行依次给出请求槽、获准草稿数、全宽连续命中数。包含同步，不用于性能测量 |
+
+成本表用历史预测估算不同总预算下的期望推进量，按 Draft 加 Verify 成本归一化。实际分配使用当前候选的预测。强制全宽覆盖非贪心、语法约束、logprobs 和候选兜底。用 `python3 tests/test_hyv4_dfly.py -v` 验证预算、条件反馈及提交边界。真实逻辑接受率按各请求获准数与全宽命中数的较小值求和，再除以获准总数。零分母单列。框架的固定分母指标不适用。
+
+此版尚未压缩 Target 输入、自动采集启动成本或支持变长 Graph。全宽对照增加计算及集合通信，不能据此推算线上加速。下方首轮结果属于此前的统一宽度版本。
+
+### 2026-12-17 首轮实机校验
+
+单机 gfx936，attention DP8、EP8，HY4-Flash INT4、FP8 KV、Eager，关闭 HiSparse 和两种候选兜底。对比同节点历史原生记录 `off/ab17a.jsonl` 与 `off/av17y.jsonl`，逐条核对输入 ID 哈希、生成长度和首包 token 数。两组预热、执行顺序和动态批次不同，以下只作功能诊断，未控制成本模型的冷启动。服务日志 `off/av17y_d.log` 中各宽度均出现过。
+
+| 负载 | 请求数 | 与原生完全相同 | 原生平均 TPOT（ms） | AV 平均 TPOT（ms） |
+| --- | ---: | ---: | ---: | ---: |
+| GSM8K 单条 | 1 | 1 | 84.03 | 111.47 |
+| 单 token 重复 | 1 | 1 | 335.38 | 358.12 |
+| HumanEval 单条 | 1 | 0 | 71.28 | 80.50 |
+| ShareGPT 单条 | 1 | 1 | 237.41 | 255.95 |
+| GSM8K 并发 8 | 8 | 0 | 101.77 | 122.05 |
+| 128K 固定前缀 | 1 | 1 | 341.05 | 351.16 |
+
+128K 仍有 127 轮零接受，日志在该请求期间保持宽度 7。另两次 HumanEval 未切宽时与原生相同，GSM8K 并发复跑分别有 5/8 和 2/8 与原生一致。复跑的前缀缓存和调度存在差异，尚未分离变宽、数值与批次影响。通过单测不等于实机一致性通过。下一步需固定请求槽与前缀缓存，记录首次分歧的逐行 Target logits、KV 和历史状态。暂不默认开启。
