@@ -21,7 +21,7 @@ CAP = 6144
 _ALIGNMENT = 128
 _DIAG = os.environ.get("SGLANG_HCU_PREFILL_COUNTS", "0") == "1"
 _TRACE = os.environ.get("RSI_TRACE_TOPK") == "1"
-_SAMPLE_MODE = int(os.environ.get("SGLANG_HCU_TOPK_SAMPLE_MODE", "0"))
+_SAMPLE_MODE = int(os.environ.get("SGLANG_HCU_TOPK_SAMPLE_MODE", "2"))
 if _SAMPLE_MODE not in (0, 1, 2):
     raise ValueError("SGLANG_HCU_TOPK_SAMPLE_MODE must be 0, 1 or 2")
 _FILTER_PIVOT = os.environ.get("SGLANG_HCU_TOPK_FILTER_PIVOT", "0") == "1"

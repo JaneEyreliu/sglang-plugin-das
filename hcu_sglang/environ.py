@@ -89,7 +89,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_FUSE_QLORA_RMS_INT8": (EnvBool, False),
     "SGLANG_HCU_FUSE_SWA_MASK": (EnvBool, False),
     "SGLANG_HCU_TOPK_FILTER_PIVOT": (EnvBool, False),
-    "SGLANG_HCU_TOPK_SAMPLE_MODE": (EnvInt, 0),
+    "SGLANG_HCU_TOPK_SAMPLE_MODE": (EnvInt, 2),
     "SGLANG_HCU_PMLA_R1_V34": (EnvInt, 0),
     "SGLANG_HCU_PMLA_R1_SCHED": (EnvBool, False),
     "SGLANG_HCU_DRAFT_COMPACT_UNPACK": (EnvBool, False),
