@@ -69,6 +69,20 @@ def enabled(view=None) -> bool:
     return _glm_fp8_enabled(view) or hy4_flash_enabled(view)
 
 
+_HY4_FLASH_NUM_LAYERS = 42
+_HY4_FLASH_DSA_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
+_HY4_FLASH_SWA_LAYERS = tuple(i for i in range(_HY4_FLASH_NUM_LAYERS) if i not in _HY4_FLASH_DSA_LAYERS)
+_HY4_FLASH_SWA_RING_SIZE = 576  # > 512 + 7 = 519, multiple of 64
+
+
+def m1_swa_ring_enabled(view=None) -> bool:
+    return os.getenv("HCU_HISPARSE_M1_SWA_RING", "0") == "1" and hy4_flash_enabled(view)
+
+
+def m2_shared_scratch_enabled(view=None) -> bool:
+    return os.getenv("HCU_HISPARSE_M2_SHARED_SCRATCH", "0") == "1" and hy4_flash_enabled(view)
+
+
 def _hy4_flash_max_spec_steps() -> int:
     return 8
 
@@ -217,7 +231,7 @@ def _spec_source():
 
 
 @lru_cache(maxsize=None)
-def _spec_module(cache_args, reuse=False):
+def _spec_module(cache_args, reuse=False, shared_scratch=False, l2_slots=0,trial="base"):
     from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
     item_size_bytes, block_size, num_top_k, hot_buffer_size, num_steps, record_miss_plan = cache_args
@@ -235,13 +249,47 @@ def _spec_module(cache_args, reuse=False):
         flags.append("-DHCU_HISPARSE_VECTOR_GATHER")
     if reuse:
         flags.append("-DHCU_HISPARSE_REUSE")
+    if shared_scratch:
+        flags.append("-DHCU_HISPARSE_SHARED_SCRATCH")
     name = "hcu_hisparse_spec"
-    overlap = reuse and os.getenv("HCU_HISPARSE_IO_OVERLAP") == "1"
+    # M2 shared scratch copies admitted KV from scratch->hot in commit_kernel,
+    # so gather_kernel must complete H2D copies before commit_kernel launches.
+    overlap = (not shared_scratch) and reuse and os.getenv("HCU_HISPARSE_IO_OVERLAP") == "1"
     if overlap:
         flags.append("-DHCU_HISPARSE_IO_OVERLAP")
-        name += "_overlap_v2"
+        name += "_overlap_v3"
+        if l2_slots:
+            flags.append(f"-DHCU_L2_KV={l2_slots}")
+            name += f"_l2_{l2_slots}_v3"
+    elif shared_scratch:
+        name += "_m2reuse_v2" if reuse else "_m2_v2"
     elif flags:
-        name += "_reuse" if reuse else "_vector"
+        name += "_reuse_v3" if reuse else "_vector_v3"
+    if os.getenv("HCU_HISPARSE_KV_REPORT") == "1":
+        flags.append("-DHCU_KV_REPORT")
+        name += "_report1"
+    if trial=="fixed":
+        flags.append("-DHCU_L2_FIXED")
+        name+="_fixed"
+    if trial=="noreuse":
+        flags.append("-DHCU_DISABLE_REUSE_POLICY")
+        name+="_no_policy"
+    if overlap and (item_size_bytes,block_size,num_top_k,hot_buffer_size,num_steps,record_miss_plan)==(656,64,2048,8192,7,False):
+        variant=os.getenv("HCU_HS_VARIANT","original")
+        if variant!="original":
+            if not is_hcu() or "gfx936" not in __import__("torch").cuda.get_device_properties(0).gcnArchName:
+                raise RuntimeError("HS variants require gfx936")
+            for option in variant.split("_"):
+                if option=="wave":flags.append("-DHCU_HS_WAVE")
+                elif option=="pack" and not l2_slots:flags.append("-DHCU_HS_PACK")
+                elif option=="safe":flags.append("-DHCU_HS_SAFE")
+                elif option=="audit":flags.append("-DHCU_HS_AUDIT")
+                elif option in ("map256","map512","map1024"):flags.append("-DHCU_HS_MAP="+option[3:])
+                elif option in ("cta6","cta12","cta16","cta8","cta48","cta96","cta128","cta192","cta256"):flags.append("-DHCU_HS_CTA="+option[3:])
+                elif option in ("budget32","budget64","budget128") and l2_slots and trial!="fixed":
+                    flags.append("-DHCU_HS_BUDGET="+option[6:])
+                else:raise ValueError(option)
+            name+="_hs1917_"+variant
     return load_jit(
         name,
         *template_args,
@@ -369,8 +417,25 @@ def around_load_cache_to_device_buffer_spec_mla(
         miss_src = miss_dst = miss_count = empty
 
     args = (item_size_bytes, _GATHER_BLOCK_SIZE, num_top_k, hot_buffer_size, num_steps, record_miss_plan)
-    if getattr(state.cache_policy, "_hcu_reuse", False) and num_steps == 7:
-        module = _spec_module(args, reuse=True)
+    arena41=getattr(state.cache_policy,"_arena41",None)
+    if arena41 is not None:
+        if record_miss_plan:raise RuntimeError("V4.1 has no miss-plan consumer")
+        return arena41.send(state.cache_policy._hcu_layer_id,top_k_tokens,device_buffer_tokens,
+                            host_cache_locs,device_buffer_locs,host_cache,device_buffer,
+                            top_k_device_locs,req_pool_indices,seq_lens,state.scratch_locs,
+                            num_real_reqs,"arena41")
+    use_reuse = bool(getattr(state.cache_policy, "_hcu_reuse", False) and num_steps == 7)
+    use_m2 = bool(getattr(state.cache_policy, "_hcu_m2_shared_scratch", False))
+    extra = ()
+    slots = 0
+    if use_reuse and not record_miss_plan and num_top_k == 2048 and item_size_bytes == 656:
+        pool = getattr(state.cache_policy, "_hcu_l2", None)
+        if pool is not None:
+            slots = (pool.shape[1] - 64) // 166
+            extra = (pool, _HY4_FLASH_DSA_LAYERS.index(state.cache_policy._hcu_layer_id))
+    if use_m2 or use_reuse:
+        trial="repair" if (use_reuse and getattr(state.cache_policy,"_repair41",False)) else "base"
+        module = _spec_module(args, reuse=use_reuse, shared_scratch=use_m2, l2_slots=slots, trial=trial)
     else:
         module = _jit_spec_module(*args)
     module.load_cache_to_device_buffer_spec(
@@ -392,7 +457,30 @@ def around_load_cache_to_device_buffer_spec_mla(
         miss_src,
         miss_dst,
         miss_count,
+        *extra,
     )
+    if os.getenv("HCU_HISPARSE_MISS_STATS") == "1" and not torch.cuda.is_current_stream_capturing():
+        if torch.cuda.current_device() == 0:
+            _cnt = getattr(around_load_cache_to_device_buffer_spec_mla, "_stat_cnt", 0)
+            around_load_cache_to_device_buffer_spec_mla._stat_cnt = _cnt + 1
+            _step_id = _cnt // 47
+            if _step_id in (5, 15, 30, 50) or (_step_id > 50 and _step_id % 40 == 0):
+                _lid = getattr(state.cache_policy, "_hcu_layer_id", -1)
+                _nreal = int(num_real_reqs.item())
+                if _nreal > 0:
+                    _rids = req_pool_indices[:_nreal]
+                    _mc = state.scratch_state[0, _rids].tolist()
+                    _cap = int(state.scratch_locs.size(1))
+                    _nslots = int(state.cache_index.size(0))
+                    _deg = int((state.scratch_state[0, 3 * _nslots + _rids] < 0).sum().item())
+                    _ovf = sum(1 for x in _mc if x > _cap)
+                    _reuse_f = int(getattr(state.cache_policy, "_hcu_reuse", False) and num_steps == 7)
+                    print(
+                        f"[HISPARSE_STAT] step={_step_id} lid={_lid:2d} steps={num_steps} reuse={_reuse_f} "
+                        f"nreal={_nreal} cap={_cap} miss_min={min(_mc)} miss_avg={sum(_mc)/len(_mc):.1f} "
+                        f"miss_max={max(_mc)} ovf={_ovf} degraded={_deg}",
+                        flush=True,
+                    )
 
 
 @lru_cache(maxsize=None)
@@ -610,8 +698,24 @@ def around_spec_swap_manager_init(original, self, coordinator, *, num_draft_toke
         self.NUM_COUNTERS_PER_REQUEST * max_num_req_slots,
         self.NUM_METADATA_VALUES_PER_OCCURRENCE * workspace_capacity,
     )
-    if os.getenv("HCU_HISPARSE_IO_OVERLAP") == "1" and os.getenv("HCU_HISPARSE_REUSE") == "1":
+    if os.getenv("HCU_HISPARSE_IO_OVERLAP") == "1" and os.getenv("HCU_HISPARSE_REUSE") == "1" and not m2_shared_scratch_enabled():
         metadata_width = max(metadata_width, 8 * workspace_capacity)
+    l2_slots = int(os.getenv("HCU_HISPARSE_L2_SLOTS", "0"))
+    self._hcu_l2 = None
+    if l2_slots:
+        if (l2_slots not in (256,512,1024,2048,4096,8192,16384)
+                or layer_num != 42 or num_draft_tokens != 7 or coordinator.top_k != 2048
+                or coordinator.device_buffer_size not in (4096,8192,16384)
+                or m2_shared_scratch_enabled() or os.getenv("HCU_HISPARSE_REUSE") != "1"
+                or os.getenv("HCU_HISPARSE_IO_OVERLAP") != "1"):
+            raise ValueError("L2 requires HY4 7x2048, per-layer scratch, reuse and IO overlap")
+        metadata_width = max(metadata_width, 10 * workspace_capacity)
+        self._hcu_l2 = torch.zeros((max_num_req_slots, 64 + l2_slots * 166),
+                                   dtype=torch.int32, device=coordinator.device)
+        print(f"[HiSparse L2] slots={l2_slots} rows={max_num_req_slots} bytes={self._hcu_l2.numel()*4}",flush=True)
+    self._kv_report = os.getenv("HCU_HISPARSE_KV_REPORT") == "1"
+    if self._kv_report:
+        metadata_width = max(metadata_width,10*14336+16)
     self._scratch_state = torch.full(
         (max_num_req_slots + 1, metadata_width),
         -1,
@@ -619,29 +723,82 @@ def around_spec_swap_manager_init(original, self, coordinator, *, num_draft_toke
         device=coordinator.device,
     )
     self._scratch_state[0].zero_()
-    self.req_to_scratch = torch.zeros(
-        (layer_num, max_num_req_slots, self.scratch_capacity),
-        dtype=torch.int32,
-        device=coordinator.device,
-    )
-    self.states = tuple(
-        HiSparseSpecState(
-            cache_index=self._cache_index[layer_id],
-            cache_policy=self._cache_policy[layer_id],
-            scratch_locs=self.req_to_scratch[layer_id],
-            scratch_state=self._scratch_state,
+    if getattr(coordinator.mem_pool_device, "_hcu_m1_swa_ring", False):
+        _smax = coordinator.mem_pool_device._hcu_m1_swa_max_reqs
+        if max_num_req_slots > _smax:
+            raise RuntimeError(
+                f"M1 SWA ring swa_max_reqs={_smax} < req_to_token_pool max_num_req_slots={max_num_req_slots}"
+            )
+    self._hcu_m1_swa_max_reqs_checked = True
+    self._hcu_m2_shared_scratch = False
+    if m2_shared_scratch_enabled():
+        _max_running = int(getattr(coordinator.mem_pool_device, "max_running_requests", 0) or 16)
+        _override_rows = int(os.getenv("HCU_M2_SHARED_SCRATCH_ROWS", "0") or 0)
+        shared_rows = _override_rows if _override_rows > 0 else max(_max_running, 16)
+        shared_rows = min(shared_rows, max_num_req_slots)
+        total_shared_slots = shared_rows * self.scratch_capacity
+        shared_flat = coordinator.token_to_kv_pool_allocator.hisparse_attn_allocator.alloc(
+            total_shared_slots
         )
-        for layer_id in range(layer_num)
-    )
+        if shared_flat is None:
+            raise RuntimeError(
+                f"HiSparse M2 failed to allocate {total_shared_slots} shared scratch slots "
+                f"({shared_rows} rows x {self.scratch_capacity})."
+            )
+        self._hcu_shared_scratch_locs = shared_flat.to(torch.int32).view(
+            shared_rows, self.scratch_capacity
+        )
+        self.req_to_scratch = self._hcu_shared_scratch_locs.unsqueeze(0).expand(
+            layer_num, -1, -1
+        )
+        self._hcu_m2_shared_scratch = True
+        self.states = tuple(
+            HiSparseSpecState(
+                cache_index=self._cache_index[layer_id],
+                cache_policy=self._cache_policy[layer_id],
+                scratch_locs=self._hcu_shared_scratch_locs,
+                scratch_state=self._scratch_state,
+            )
+            for layer_id in range(layer_num)
+        )
+    else:
+        self.req_to_scratch = torch.zeros(
+            (layer_num, max_num_req_slots, self.scratch_capacity),
+            dtype=torch.int32,
+            device=coordinator.device,
+        )
+        self.states = tuple(
+            HiSparseSpecState(
+                cache_index=self._cache_index[layer_id],
+                cache_policy=self._cache_policy[layer_id],
+                scratch_locs=self.req_to_scratch[layer_id],
+                scratch_state=self._scratch_state,
+            )
+            for layer_id in range(layer_num)
+        )
+    if os.getenv("HS41_LAYOUT"):
+        if self._hcu_m2_shared_scratch or self._hcu_l2 is not None:
+            raise ValueError("HS41 requires private layer scratch")
+        if not (layer_num==42 and self.scratch_capacity==6144 and coordinator.device_buffer_size==8192
+                and coordinator.top_k==2048 and num_draft_tokens==7 and os.getenv("HCU_HISPARSE_REUSE")=="1"
+                and os.getenv("HCU_HS_VARIANT")=="map256_wave_pack_cta6_safe"
+                and os.getenv("HCU_HISPARSE_IO_OVERLAP")=="1"):
+            raise ValueError("Unsupported HS41 cache geometry or repair variant")
+        from hcu_sglang.arena41 import attach
+        attach(self,max_num_req_slots,coordinator.device,os.environ["HS41_LAYOUT"])
+    for _lid, _st in enumerate(self.states):
+        _st.cache_policy._hcu_layer_id = _lid
+        _st.cache_policy._hcu_m2_shared_scratch = self._hcu_m2_shared_scratch
     if (
         os.getenv("HCU_HISPARSE_REUSE") == "1"
         and layer_num == 42
-        and coordinator.device_buffer_size == 4096
+        and coordinator.device_buffer_size in (4096, 8192, 16384)
         and coordinator.top_k == 2048
         and num_draft_tokens == 7
     ):
-        for layer_id in (17, 25, 29, 33):
+        for layer_id in (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41):
             self.states[layer_id].cache_policy._hcu_reuse = True
+            self.states[layer_id].cache_policy._hcu_l2 = self._hcu_l2
     tokens = torch.arange(
         coordinator.device_buffer_size,
         dtype=torch.int64,
@@ -663,6 +820,28 @@ def around_spec_swap_manager_init(original, self, coordinator, *, num_draft_toke
         dtype=torch.int32,
         device=coordinator.device,
     )
+    self._history_rows = {}
+    if os.getenv("HCU_HISPARSE_HISTORY") == "1":
+        if self._hcu_m2_shared_scratch or coordinator.top_k != 2048 or num_draft_tokens != 7:
+            raise ValueError("history requires HY4 7x2048 and dedicated scratch")
+        self._history_stream = torch.cuda.Stream(device=coordinator.device)
+        # The next layer may run while SWA consumes the demand workspace.
+        # Keep union counters, hash epochs and output locations disjoint.
+        self._history_workspace = self._scratch_state.clone()
+        self._history_locs = torch.empty_like(self.single_step_device_locs)
+        self._history_states = {}
+        self._hcu_generation = torch.zeros(max_num_req_slots,dtype=torch.long,device=coordinator.device)
+        for lid in (0,1,5,9,13,17,21):
+            base = self.states[lid]
+            self._history_states[lid] = HiSparseSpecState(
+                cache_index=base.cache_index, cache_policy=base.cache_policy,
+                scratch_locs=base.scratch_locs, scratch_state=self._history_workspace)
+            self._history_rows[lid] = (
+                torch.full((max_num_req_slots,2048),-1,dtype=torch.int32,device=coordinator.device),
+                torch.full((max_num_req_slots,),-1,dtype=torch.long,device=coordinator.device),
+                torch.full((max_num_req_slots,),-1,dtype=torch.long,device=coordinator.device),
+                torch.cuda.Event(),torch.cuda.Event())
+    self._hcu_one = torch.ones(1, dtype=torch.int32, device=coordinator.device)
     self._double_buffer_extra = (
         2 * num_draft_tokens <= coordinator.mem_pool_device.page_size - 1
     )
@@ -714,6 +893,27 @@ def around_spec_prepare_verify(original, self, batch):
     self._active_verify_bank = bank
     self._verify_slot_phase += 1
     extra_start = _extra_bank_start(self, coordinator, bank)
+    _dev_pool = coordinator.mem_pool_device
+    if (
+        os.getenv("HCU_HISPARSE_SPEC_FUSE", "1") == "1"
+        and not getattr(_dev_pool, "_hcu_m1_swa_ring", False)
+    ):
+        from hcu_sglang import spec_fuse as _sf
+        if _sf.prepare_verify_fused(
+            req_pool_indices,
+            start_positions,
+            verify_cache_locs,
+            coordinator.req_to_device_buffer,
+            coordinator.req_device_buffer_tokens,
+            coordinator.req_device_buffer_token_locs,
+            coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping,
+            self.num_draft_tokens,
+            extra_start,
+        ):
+            if not getattr(self, "_spec_fuse_prep_logged", False):
+                self._spec_fuse_prep_logged = True
+                print("[HiSparse P1] prepare_verify_fused active", flush=True)
+            return None
     row_indices = torch.repeat_interleave(req_pool_indices, self.num_draft_tokens)
     offsets = (
         torch.arange(
@@ -738,6 +938,18 @@ def around_spec_prepare_verify(original, self, batch):
     coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping[
         verify_cache_locs
     ] = device_locs
+    _dev_pool = coordinator.mem_pool_device
+    if getattr(_dev_pool, "_hcu_m1_swa_ring", False):
+        _swa_map = _dev_pool.full_to_swa_ring_index_mapping
+        _ring = _dev_pool._hcu_m1_swa_ring_size
+        _base = _dev_pool._hcu_m1_swa_base
+        _smax = _dev_pool._hcu_m1_swa_max_reqs
+        _safe_r = row_indices.to(torch.int64).clamp(0, _smax - 1)
+        _swa_locs = _base + _safe_r * _ring + (token_positions % _ring)
+        _v_ok = (verify_cache_locs > 0) & (row_indices >= 0) & (row_indices < _smax)
+        _swa_map[verify_cache_locs.clamp_min(0)] = torch.where(
+            _v_ok, _swa_locs.to(_swa_map.dtype), torch.zeros_like(_swa_locs, dtype=_swa_map.dtype)
+        )
 
 
 def around_spec_backup_device_locs_to_host(original, self, host_locs, device_locs):
@@ -790,6 +1002,62 @@ def around_spec_commit_accept_tokens(original, self, batch, accept_indices):
         raise ValueError("HiSparse verify cache locations are not request-aligned.")
 
     coordinator.wait_for_pending_backup()
+    _dev_pool = coordinator.mem_pool_device
+    if (
+        os.getenv("HCU_HISPARSE_SPEC_FUSE", "1") == "1"
+        and not getattr(_dev_pool, "_hcu_m1_swa_ring", False)
+    ):
+        from hcu_sglang import spec_fuse as _sf
+        mapping = coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        verify_width = verify_cache_locs.numel() // batch_size
+        bank_start = _extra_bank_start(self, coordinator, self._active_verify_bank)
+        width = int(accept_indices.shape[1])
+        total_out = batch_size * width
+        bufs = getattr(self, "_spec_fuse_commit_bufs", None)
+        if bufs is None or bufs[0][0].numel() < total_out:
+            cap = max(total_out, 256)
+            bufs = [
+                (
+                    torch.empty(cap, dtype=mapping.dtype, device=mapping.device),
+                    torch.empty(cap, dtype=mapping.dtype, device=mapping.device),
+                    torch.empty(cap, dtype=coordinator.req_to_host_pool.dtype, device=mapping.device),
+                )
+                for _ in range(2)
+            ]
+            self._spec_fuse_commit_bufs = bufs
+        b_src, b_dst, b_host = bufs[self._active_verify_bank & 1]
+        out_src = b_src[:total_out]
+        out_dst = b_dst[:total_out]
+        out_host = b_host[:total_out]
+        if _sf.commit_accept_fused(
+            batch.req_pool_indices,
+            batch.seq_lens,
+            accept_indices,
+            verify_cache_locs,
+            mapping,
+            coordinator.req_to_token_pool.req_to_token,
+            coordinator.req_to_device_buffer,
+            coordinator.req_to_host_pool,
+            coordinator.req_device_buffer_tokens,
+            coordinator.req_device_buffer_token_locs,
+            out_src,
+            out_dst,
+            out_host,
+            verify_width,
+            coordinator.device_buffer_size,
+            bank_start,
+        ):
+            if not getattr(self, "_spec_fuse_commit_logged", False):
+                self._spec_fuse_commit_logged = True
+                print("[HiSparse P1] commit_accept_fused active", flush=True)
+            coordinator.mem_pool_device.transfer_values_on_device(
+                dst_indices=out_dst,
+                src_indices=out_src,
+            )
+            self._backup_device_locs_to_host(out_host, out_dst)
+            for req in batch.reqs:
+                coordinator._skip_first_backup[req.kv.req_pool_idx] = True
+            return None
     valid = accept_indices >= 0
     counts = valid.sum(dim=1)
     steps = torch.arange(accept_indices.shape[1], device=accept_indices.device)
@@ -830,6 +1098,9 @@ def around_spec_commit_accept_tokens(original, self, batch, accept_indices):
 
     mapping.index_fill_(0, verify_cache_locs, 0)
     mapping[canonical_locs] = torch.where(cache_mask, cache_locs, 0)
+    _dev_pool = coordinator.mem_pool_device
+    if getattr(_dev_pool, "_hcu_m1_swa_ring", False):
+        _dev_pool.full_to_swa_ring_index_mapping.index_fill_(0, verify_cache_locs.clamp_min(0), 0)
     bank_cols = bank_start + steps
     coordinator.req_device_buffer_tokens[:, req_pool_indices, bank_cols] = (
         torch.where(
@@ -861,6 +1132,38 @@ def around_spec_commit_accept_tokens(original, self, batch, accept_indices):
     return None
 
 
+def issue_history(coordinator, layer, batch):
+    """Overlap a previous logical TopK hint with independent indexer work.
+
+    A subsequent demand swap still resolves every true TopK, including misses.
+    Never read recent accepted KV while its Host backup can still be pending.
+    """
+    import torch
+    swap = coordinator.spec_swap
+    rows = getattr(swap, "_history_rows", {}).get(layer)
+    if rows is None:
+        return None
+    tokens, ids, generations, fork, done = rows
+    reqs = batch.req_pool_indices
+    bs = reqs.numel()
+    if not bs or bs > ids.numel() or batch.seq_lens.numel() != bs:
+        return None
+    current = torch.cuda.current_stream(reqs.device)
+    stream = swap._history_stream
+    fork.record(current)
+    stream.wait_event(fork)
+    with torch.cuda.stream(stream):
+        lens = batch.seq_lens.to(torch.int32)
+        safe = reqs.clamp(0, ids.numel()-1)
+        valid = (reqs == ids[:bs]) & (swap._hcu_generation[safe] == generations[:bs])
+        old = tokens[:bs]
+        hints = torch.where(valid[:,None] & (old < lens[:,None]-128), old, -1)
+        swap.swap_in(reqs, lens, hints.unsqueeze(1), layer,
+                     out_locs=swap._history_locs[:bs], _history_only=True)
+        done.record(stream)
+    return done
+
+
 def around_spec_swap_in(
     original,
     self,
@@ -868,8 +1171,17 @@ def around_spec_swap_in(
     compressed_seq_lens,
     top_k_result,
     layer_id,
+    out_locs=None,
     **plan,
 ):
+    if top_k_result.shape[1] == 7 and not plan:
+        rows = getattr(self, "_history_rows", {}).get(layer_id)
+        if rows is not None and top_k_result.shape[-1] == 2048:
+            tokens, ids, generations, _, _ = rows
+            bs = req_pool_indices.numel()
+            tokens[:bs].copy_(top_k_result[:, -1])
+            ids[:bs].copy_(req_pool_indices)
+            generations[:bs].copy_(self._hcu_generation[req_pool_indices.clamp(0, ids.numel()-1)])
     if not enabled() or top_k_result.shape[1] != 1:
         return original(
             self,
@@ -887,16 +1199,20 @@ def around_spec_swap_in(
     num_reqs = req_pool_indices.size(0)
     num_top_k = top_k_result.shape[2]
     coordinator = self._coordinator
-    single_locs = getattr(self, "single_step_device_locs", None)
-    if single_locs is None or single_locs.size(0) < num_reqs or single_locs.size(2) < num_top_k:
-        single_locs = torch.full(
-            (max(num_reqs, self.top_k_device_locs.size(0)), 1, max(num_top_k, coordinator.top_k)),
-            -1,
-            dtype=torch.int32,
-            device=coordinator.device,
-        )
-        self.single_step_device_locs = single_locs
-    top_k_indices = single_locs[:num_reqs, :1, :num_top_k]
+    if out_locs is not None:
+        top_k_indices = out_locs
+    else:
+        single_locs = getattr(self, "single_step_device_locs", None)
+        if single_locs is None or single_locs.size(0) < num_reqs or single_locs.size(2) < num_top_k:
+            single_locs = torch.full(
+                (max(num_reqs, self.top_k_device_locs.size(0)), 1, max(num_top_k, coordinator.top_k)),
+                -1,
+                dtype=torch.int32,
+                device=coordinator.device,
+            )
+            self.single_step_device_locs = single_locs
+        top_k_indices = single_locs[:num_reqs, :1, :num_top_k]
+    from_history = plan.pop("_history_only",False)
     load_cache_to_device_buffer_spec_mla(
         top_k_tokens=top_k_result,
         device_buffer_tokens=coordinator.req_device_buffer_tokens[layer_id],
@@ -907,7 +1223,7 @@ def around_spec_swap_in(
         top_k_device_locs=top_k_indices,
         req_pool_indices=req_pool_indices,
         seq_lens=compressed_seq_lens.to(torch.int32),
-        state=self.states[layer_id],
+        state=self._history_states[layer_id] if from_history else self.states[layer_id],
         num_real_reqs=coordinator.num_real_reqs,
         **plan,
     )
@@ -1009,8 +1325,503 @@ def after_capture_prepare(result, runner, *args, **kwargs):
     return result
 
 
+
+
+def around_hisparse_register_mapping(original, self, full_to_hisparse_device_index_mapping):
+    res = original(self, full_to_hisparse_device_index_mapping)
+    if getattr(self, "_hcu_m1_swa_ring", False):
+        import torch
+        self.full_to_swa_ring_index_mapping = torch.zeros(
+            tuple(full_to_hisparse_device_index_mapping.shape),
+            dtype=full_to_hisparse_device_index_mapping.dtype,
+            device=full_to_hisparse_device_index_mapping.device,
+        )
+    return res
+
+
+def around_hisparse_set_mla_kv_buffer(original, self, layer, loc_info, cache_k_nope, cache_k_rope):
+    if (
+        getattr(self, "_hcu_m1_swa_ring", False)
+        and layer.layer_id in self._hcu_m1_swa_layers
+    ):
+        import torch
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, unwrap_write_loc
+
+        loc, _, _ = unwrap_write_loc(loc_info)
+        capturing = torch.cuda.is_current_stream_capturing()
+        first_swa = self._hcu_m1_first_swa_layer
+        cache = getattr(self, "_hcu_m1_swa_write_cache", None)
+        swa_map = self.full_to_swa_ring_index_mapping
+        if layer.layer_id != first_swa and cache is not None:
+            loc_ref, loc_ver, map_ver, cached_cap, cached_out = cache
+            if (
+                loc_ref() is loc
+                and loc_ver == loc._version
+                and map_ver == swa_map._version
+                and cached_cap == capturing
+            ):
+                swa_loc = cached_out
+            else:
+                safe_idx = loc.clamp(0, swa_map.shape[0] - 1)
+                swa_loc = torch.where(loc > 0, swa_map[safe_idx], torch.zeros_like(loc, dtype=swa_map.dtype))
+                self._hcu_m1_swa_write_cache = (weakref.ref(loc), loc._version, swa_map._version, capturing, swa_loc)
+        else:
+            safe_idx = loc.clamp(0, swa_map.shape[0] - 1)
+            swa_loc = torch.where(loc > 0, swa_map[safe_idx], torch.zeros_like(loc, dtype=swa_map.dtype))
+            self._hcu_m1_swa_write_cache = (weakref.ref(loc), loc._version, swa_map._version, capturing, swa_loc)
+        return MLATokenToKVPool.set_mla_kv_buffer(
+            self, layer, swa_loc, cache_k_nope, cache_k_rope
+        )
+    return original(self, layer, loc_info, cache_k_nope, cache_k_rope)
+
+
+def around_map_last_loc_to_buffer(
+    original, self, seq_lens, out_cache_loc, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+):
+    res = original(
+        self, seq_lens, out_cache_loc, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+    )
+    dev_pool = self.mem_pool_device
+    if getattr(dev_pool, "_hcu_m1_swa_ring", False) and not self.is_dsv4_hisparse:
+        import torch
+        compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
+            out_cache_loc
+        )
+        swa_map = dev_pool.full_to_swa_ring_index_mapping
+        ring = dev_pool._hcu_m1_swa_ring_size
+        base = dev_pool._hcu_m1_swa_base
+        smax = dev_pool._hcu_m1_swa_max_reqs
+        pos = (seq_lens.to(torch.int64) - 1).clamp_min(0)
+        safe_r = req_pool_indices.to(torch.int64).clamp(0, smax - 1)
+        swa_locs = base + safe_r * ring + (pos % ring)
+        ok = (compressed_locs > 0) & (req_pool_indices >= 0) & (req_pool_indices < smax)
+        swa_map[compressed_locs.clamp_min(0)] = torch.where(
+            ok, swa_locs.to(swa_map.dtype), torch.zeros_like(swa_locs, dtype=swa_map.dtype)
+        )
+    return res
+
+
+def around_mla_create_buffers(original, self):
+    from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+
+    if not (
+        isinstance(self, HiSparseDSATokenToKVPool)
+        and m1_swa_ring_enabled()
+        and self.layer_num == _HY4_FLASH_NUM_LAYERS
+        and self.start_layer == 0
+    ):
+        return original(self)
+
+    from contextlib import nullcontext
+    import torch
+    from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+
+    max_running = int(getattr(self, "max_running_requests", 0) or 0)
+    override_max_reqs = int(os.getenv("HCU_M1_SWA_MAX_REQS", "0") or 0)
+    swa_max_reqs = (
+        override_max_reqs
+        if override_max_reqs > 0
+        else max(max_running * 2 + 16, 128)
+    )
+    swa_total_slots = swa_max_reqs * _HY4_FLASH_SWA_RING_SIZE + self.page_size
+    dsa_set = frozenset(_HY4_FLASH_DSA_LAYERS)
+    with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+        with (
+            torch.cuda.use_mem_pool(self.custom_mem_pool)
+            if self.custom_mem_pool
+            else nullcontext()
+        ):
+            self.kv_buffer = [
+                torch.zeros(
+                    (
+                        (self.size + self.page_size)
+                        if layer_id in dsa_set
+                        else swa_total_slots,
+                        1,
+                        self.kv_cache_dim,
+                    ),
+                    dtype=self.store_dtype,
+                    device=self.device,
+                )
+                for layer_id in range(self.layer_num)
+            ]
+    self._hcu_m1_swa_ring = True
+    self._hcu_m1_swa_ring_size = _HY4_FLASH_SWA_RING_SIZE
+    self._hcu_m1_swa_base = self.page_size
+    self._hcu_m1_swa_max_reqs = swa_max_reqs
+    self._hcu_m1_dsa_layers = _HY4_FLASH_DSA_LAYERS
+    self._hcu_m1_swa_layers = frozenset(_HY4_FLASH_SWA_LAYERS)
+    self._hcu_m1_swa_layer_tuple = _HY4_FLASH_SWA_LAYERS
+    self._hcu_m1_first_swa_layer = min(_HY4_FLASH_SWA_LAYERS)
+    self._hcu_dsa_data_ptrs = torch.tensor(
+        [self.kv_buffer[l].data_ptr() for l in _HY4_FLASH_DSA_LAYERS],
+        dtype=torch.uint64,
+        device=self.device,
+    )
+    self._hcu_dsa_data_strides = torch.full_like(
+        self._hcu_dsa_data_ptrs, self.kv_cache_dim * self.store_dtype.itemsize
+    )
+    self._hcu_swa_data_ptrs = torch.tensor(
+        [self.kv_buffer[l].data_ptr() for l in _HY4_FLASH_SWA_LAYERS],
+        dtype=torch.uint64,
+        device=self.device,
+    )
+    return None
+
+
+def around_transfer_values_on_device(original, self, dst_indices, src_indices):
+    if not getattr(self, "_hcu_m1_swa_ring", False):
+        return original(self, dst_indices, src_indices)
+    if src_indices.numel() == 0:
+        return None
+    from sglang.kernels.ops.kvcache.cache_move import copy_all_layer_kv_cache_func
+
+    config = {
+        "bytes_per_tile": 128,
+        "byte_tiles": (self.bytes_per_token + 127) // 128,
+        "num_warps": 4,
+    }
+    for start in range(0, src_indices.numel(), 256):
+        src = src_indices[start : start + 256].contiguous()
+        dst = dst_indices[start : start + 256].contiguous()
+        copy_all_layer_kv_cache_func(
+            self._hcu_dsa_data_ptrs,
+            self._hcu_dsa_data_strides,
+            dst,
+            src,
+            src.numel(),
+            1 << (src.numel() - 1).bit_length(),
+            config,
+        )
+    return None
+
+
+def _ensure_host_m1_ptr_tables(host_pool, device_pool):
+    import torch
+
+    if getattr(host_pool, "_hcu_m1_ptrs_ready", False):
+        return
+    dsa_idx = torch.tensor(
+        device_pool._hcu_m1_dsa_layers, dtype=torch.long, device=host_pool.data_ptrs.device
+    )
+    swa_idx = torch.tensor(
+        device_pool._hcu_m1_swa_layer_tuple, dtype=torch.long, device=host_pool.data_ptrs.device
+    )
+    host_pool._hcu_dsa_host_ptrs = host_pool.data_ptrs.index_select(0, dsa_idx).contiguous()
+    host_pool._hcu_swa_host_ptrs = host_pool.data_ptrs.index_select(0, swa_idx).contiguous()
+    host_pool._hcu_dsa_dev_ptrs = device_pool._hcu_dsa_data_ptrs
+    host_pool._hcu_swa_dev_ptrs = device_pool._hcu_swa_data_ptrs
+    host_pool._hcu_m1_ptrs_ready = True
+
+
+def _ordered_backup(host, device_pool, host_locs, device_locs, io_backend):
+    """Issue contiguous batches of layer pointers on the existing backup stream.
+
+    DFLY reads the five target layers first. Keep a single final release event
+    for the request's pages, including the last SWA group.
+    """
+    if (io_backend != "kernel" or host.layout != "layer_first"
+            or getattr(device_pool,"_hcu_m1_swa_ring",False)
+            or getattr(host,"_is_dummy",False) or getattr(host,"dcp_size",1) != 1
+            or getattr(device_pool,"layer_num",0) != 42
+            or getattr(host,"mtp_draft_device_pools",None)
+            or host._is_device_layer_sharded(device_pool)
+            or host.data_ptrs.numel()!=42 or host.device_data_ptrs.numel()!=42
+            or not host_locs.numel()):
+        return False
+    import torch
+    from sglang.srt.mem_cache.pool_host.mla import (
+        jit_transfer_hicache_all_layer_mla, transfer_kv_all_layer_mla,
+    )
+    # Retain the pointer tables across graph replays. Each layer occurs once.
+    key = (host.data_ptrs.data_ptr(),host.device_data_ptrs.data_ptr())
+    if getattr(host,"_hcu_ordered_key",None)!=key:
+        groups = (_HY4_FLASH_DSA_LAYERS[7:], _HY4_FLASH_DSA_LAYERS[:7],
+                  _HY4_FLASH_SWA_LAYERS)
+        assert sorted(sum(groups,())) == list(range(42))
+        tables = []
+        for g in groups:
+            idx = torch.tensor(g,dtype=torch.long,device=host.data_ptrs.device)
+            tables.append((host.data_ptrs.index_select(0,idx),
+                           host.device_data_ptrs.index_select(0,idx)))
+        host._hcu_ordered_tables = tables
+        host._hcu_ordered_key = key
+        print("[HiSparse D2H] ordered 5/7/30 layer groups",flush=True)
+    for dst,src in host._hcu_ordered_tables:
+        if host.can_use_jit:
+            jit_transfer_hicache_all_layer_mla(
+                page_size=host.page_size,ptr_dst=dst,indices_dst=host_locs,
+                ptr_src=src,indices_src=device_locs,
+                cache_dst_stride_bytes=host.token_stride_size,
+                cache_src_stride_bytes=host.device_row_stride_bytes,
+                element_size=host.kv_cache_dim*host.dtype.itemsize)
+        else:
+            host._require_packed_device_rows("transfer_kv_all_layer_mla")
+            transfer_kv_all_layer_mla(src_layers=src,dst_layers=dst,
+                src_indices=device_locs,dst_indices=host_locs,
+                item_size=host.token_stride_size,num_layers=src.numel(),num_warps_per_block=4)
+    return True
+
+
+def around_host_backup_all_layer(
+    original, self, device_pool, host_indices, device_indices, io_backend
+):
+    if (os.getenv("HCU_HISPARSE_LAYERWISE")=="1"
+            and _ordered_backup(self,device_pool,host_indices,device_indices,io_backend)):
+        return None
+    if not (
+        getattr(device_pool, "_hcu_m1_swa_ring", False)
+        and io_backend == "kernel"
+        and self.layout == "layer_first"
+    ):
+        return original(self, device_pool, host_indices, device_indices, io_backend)
+    if host_indices is None or device_indices is None or host_indices.numel() == 0:
+        return None
+    from sglang.srt.mem_cache.pool_host.mla import (
+        jit_transfer_hicache_all_layer_mla,
+        maybe_dcp_kernel_indices,
+        transfer_kv_all_layer_mla,
+    )
+
+    _ensure_host_m1_ptr_tables(self, device_pool)
+    host_indices = maybe_dcp_kernel_indices(host_indices, self.dcp_size, self.dcp_rank)
+    device_indices = maybe_dcp_kernel_indices(device_indices, self.dcp_size, self.dcp_rank)
+    if self.can_use_jit:
+        jit_transfer_hicache_all_layer_mla(
+            page_size=self.page_size,
+            ptr_dst=self._hcu_dsa_host_ptrs,
+            indices_dst=host_indices,
+            ptr_src=self._hcu_dsa_dev_ptrs,
+            indices_src=device_indices,
+            cache_dst_stride_bytes=self.token_stride_size,
+            cache_src_stride_bytes=self.device_row_stride_bytes,
+            element_size=self.kv_cache_dim * self.dtype.itemsize,
+        )
+    else:
+        transfer_kv_all_layer_mla(
+            src_layers=self._hcu_dsa_dev_ptrs,
+            dst_layers=self._hcu_dsa_host_ptrs,
+            src_indices=device_indices,
+            dst_indices=host_indices,
+            item_size=self.token_stride_size,
+            num_layers=len(device_pool._hcu_m1_dsa_layers),
+            num_warps_per_block=4,
+        )
+    return None
+
+
+def _m1_preload_swa_tail(coordinator, req):
+    import torch
+    from sglang.srt.mem_cache.pool_host.mla import (
+        jit_transfer_hicache_all_layer_mla,
+        transfer_kv_all_layer_mla,
+    )
+
+    device_pool = coordinator.mem_pool_device
+    host_pool = coordinator.mem_pool_host
+    if not getattr(device_pool, "_hcu_m1_swa_ring", False):
+        return
+    alloc_n = coordinator.host_token_len(req.kv.kv_allocated_len)
+    orig_n = len(getattr(req, "origin_input_ids", ()) or ())
+    n = min(alloc_n, orig_n) if orig_n > 0 else alloc_n
+    if n <= 0:
+        return
+    rid = int(req.kv.req_pool_idx)
+    if rid >= device_pool._hcu_m1_swa_max_reqs:
+        raise RuntimeError(
+            f"M1 SWA ring rid={rid} >= swa_max_reqs={device_pool._hcu_m1_swa_max_reqs}; "
+            "raise HCU_M1_SWA_MAX_REQS."
+        )
+    tail = min(n, 512)
+    start = n - tail
+    ring_size = device_pool._hcu_m1_swa_ring_size
+    swa_base = device_pool._hcu_m1_swa_base
+    host_locs = coordinator.req_to_host_pool[rid, start:n].to(
+        dtype=torch.int64, device=coordinator.device
+    ).contiguous()
+    pos = torch.arange(start, n, dtype=torch.int64, device=coordinator.device)
+    dst_locs = (swa_base + rid * ring_size + (pos % ring_size)).contiguous()
+    _ensure_host_m1_ptr_tables(host_pool, device_pool)
+    quota = int(os.getenv("HCU_M1_PRELOAD_BLOCK_QUOTA", "32"))
+    if getattr(host_pool, "can_use_jit", False) and host_pool.layout == "layer_first":
+        jit_transfer_hicache_all_layer_mla(
+            page_size=1,
+            ptr_dst=host_pool._hcu_swa_dev_ptrs,
+            indices_dst=dst_locs,
+            ptr_src=host_pool._hcu_swa_host_ptrs,
+            indices_src=host_locs,
+            cache_dst_stride_bytes=host_pool.device_row_stride_bytes,
+            cache_src_stride_bytes=host_pool.token_stride_size,
+            element_size=host_pool.kv_cache_dim * host_pool.dtype.itemsize,
+            block_quota=quota,
+        )
+    else:
+        transfer_kv_all_layer_mla(
+            src_layers=host_pool._hcu_swa_host_ptrs,
+            dst_layers=host_pool._hcu_swa_dev_ptrs,
+            src_indices=host_locs,
+            dst_indices=dst_locs,
+            item_size=host_pool.token_stride_size,
+            num_layers=len(device_pool._hcu_m1_swa_layer_tuple),
+            num_warps_per_block=4,
+        )
+    cnt = getattr(device_pool, "_hcu_m1_preload_log_cnt", 0)
+    if cnt < 3:
+        device_pool._hcu_m1_preload_log_cnt = cnt + 1
+        print(
+            f"[M1 SWA preload] rid={rid} orig_n={orig_n} alloc_n={alloc_n} n={n} "
+            f"tail={tail} quota={quota} host_dtype={coordinator.req_to_host_pool.dtype}",
+            flush=True,
+        )
+
+
+def around_preload_to_device_buffer(original, self, req):
+    if not getattr(self.mem_pool_device, "_hcu_m1_swa_ring", False):
+        return original(self, req)
+    n = self.host_token_len(req.kv.kv_allocated_len)
+    if n <= 0:
+        return None
+    host_indices = self.req_to_host_pool[req.kv.req_pool_idx, :n]
+    device_locs = self.req_to_device_buffer[req.kv.req_pool_idx, :n]
+    for layer_id in self.mem_pool_device._hcu_m1_dsa_layers:
+        self.mem_pool_host.load_to_device_per_layer(
+            self.mem_pool_device,
+            host_indices,
+            device_locs,
+            layer_id,
+            io_backend="kernel",
+        )
+    return None
+
+
+def _warm_prefill_hints(coordinator, req):
+    import torch
+    from sglang.kernels.ops.kvcache.hisparse import load_cache_to_device_buffer_spec_mla
+    hints = getattr(req, "_hcu_prefill_hints", None)
+    if hints is None:
+        return
+    req._hcu_prefill_hints = None
+    swap = coordinator.spec_swap
+    n = len(req.origin_input_ids)
+    if (not swap.enabled or n <= coordinator.device_buffer_size
+            or n > coordinator.host_token_len(req.kv.kv_allocated_len)
+            or hints.shape != (5,2048) or getattr(req,"retracted_stain",False)
+            or getattr(swap,"_hcu_m2_shared_scratch",False)):
+        return
+    rid = torch.tensor([req.kv.req_pool_idx],device=coordinator.device,dtype=torch.int64)
+    lens = torch.tensor([n],device=coordinator.device,dtype=torch.int32)
+    hints = hints.to(coordinator.device,dtype=torch.int32,non_blocking=True)
+    # Only access this request's RDMA-complete Host pages. No physical slot
+    # indices cross the network. Serialize with admission and row reclamation.
+    for i,lid in enumerate((25,29,33,37,41)):
+        load_cache_to_device_buffer_spec_mla(
+            top_k_tokens=hints[i].view(1,1,2048),
+            device_buffer_tokens=coordinator.req_device_buffer_tokens[lid],
+            host_cache_locs=coordinator.req_to_host_pool,
+            device_buffer_locs=coordinator.req_device_buffer_token_locs[lid],
+            host_cache=coordinator.mem_pool_host.kv_buffer[lid],
+            device_buffer=coordinator.mem_pool_device.kv_buffer[lid],
+            top_k_device_locs=swap.single_step_device_locs[:1],
+            req_pool_indices=rid,seq_lens=lens,state=swap.states[lid],
+            num_real_reqs=swap._hcu_one)
+    if not getattr(swap,"_hcu_hint_logged",False):
+        print("[HiSparse M4] preloaded five logical Prefill TopK rows",flush=True)
+        swap._hcu_hint_logged=True
+
+
+def around_admit_request_direct(original, self, req):
+    res = original(self, req)
+    if getattr(self.mem_pool_device, "_hcu_m1_swa_ring", False):
+        _m1_preload_swa_tail(self, req)
+    if os.getenv("HCU_HISPARSE_PREFILL_HINTS")=="1" and hy4_flash_enabled():
+        _warm_prefill_hints(self, req)
+    return res
+
+
+def around_reset_victim(original, self, req_pool_idx):
+    result = original(self, req_pool_idx)
+    if hasattr(self,"_pool41"):
+        self._pool41.reset(req_pool_idx)
+    if getattr(self,"_history_rows",None):
+        self._hcu_generation[req_pool_idx].add_(1)
+        n = self._hcu_generation.numel()
+        self._history_workspace[0,req_pool_idx:4*n:n].zero_()
+        self._history_workspace[req_pool_idx+1].fill_(-1)
+    if getattr(self,"_kv_report",False):
+        self._scratch_state[req_pool_idx+1,10*14336:10*14336+6].zero_()
+        if self._history_rows:
+            self._history_workspace[req_pool_idx+1,10*14336:10*14336+6].zero_()
+    pool = getattr(self, "_hcu_l2", None)
+    if pool is not None:
+        slots = (pool.shape[1]-64)//166
+        pool[req_pool_idx, :64+2*slots].zero_()
+    return result
+
+
+def around_spec_allocate_scratch(original, self, req_pool_idx):
+    if getattr(self, "_hcu_m2_shared_scratch", False):
+        return None
+    return original(self, req_pool_idx)
+
+
+def around_spec_free_unrotated_scratch(original, self, req_pool_idx):
+    if getattr(self, "_hcu_m2_shared_scratch", False):
+        return None
+    return original(self, req_pool_idx)
+
+
+def around_spec_clear_scratch(original, self, req_pool_idx):
+    if hasattr(self,"_pool41"):
+        self._pool41.release(req_pool_idx)
+    # Normal completion releases the rotated union then calls clear_scratch.
+    # free_unrotated_scratch only handles aborts before buffer allocation.
+    if getattr(self,"_kv_report",False):
+        import torch
+        tail = slice(10*14336,10*14336+6)
+        ctr = self._scratch_state[req_pool_idx+1,tail]
+        if self._history_rows:
+            ctr = torch.cat((ctr,self._history_workspace[req_pool_idx+1,tail][:3]))
+        print(f"[HiSparse KV] single_verify_history={ctr.tolist()}",flush=True)
+    pool = getattr(self, "_hcu_l2", None)
+    if pool is not None and os.getenv("HCU_HISPARSE_L2_REPORT")=="1":
+        counts=pool[req_pool_idx,:64].tolist()
+        if counts[0]:
+            print(f"[HiSparse L2] calls={counts[0]} misses={counts[1]} hits={counts[2]} "
+                  f"inserts={counts[3]} quotas={counts[16:28]} layer_misses={counts[40:52]} "
+                  f"layer_hits={counts[52:]}",flush=True)
+    if getattr(self, "_hcu_m2_shared_scratch", False):
+        return None
+    return original(self, req_pool_idx)
+
+
+def around_spec_extend_owned_locs(original, self, req_pool_idx, owned_locs):
+    if getattr(self, "_hcu_m2_shared_scratch", False):
+        return owned_locs
+    return original(self, req_pool_idx, owned_locs)
+
+
+def _step_record(original, self, batch, result):
+    ret = original(self, batch, result)
+    if (batch.forward_mode.is_decode() or batch.forward_mode.is_target_verify()) and batch.reqs:
+        # Host data only. Keep the true completed lengths to remove EOS,
+        # speculative rejections and request turnover from steady windows.
+        trace = getattr(self,"_hcu_step_file",None)
+        if trace is None:
+            prefix = os.environ["HCU_HISPARSE_STEP_TRACE"]
+            import torch
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else torch.cuda.current_device()
+            trace = open(f"{prefix}.{rank}.{os.getpid()}.tsv","x",buffering=1)
+            self._hcu_step_file = trace
+        progress = ",".join(f"{id(q)}:{len(q.output_ids)}" for q in batch.reqs)
+        trace.write(f"{batch.forward_iter}\t{batch.launch_ts:.8f}\t{int(bool(batch.after_idle_gap))}\t{int(bool(getattr(result,'can_run_cuda_graph',False)))}\t{progress}\n")
+    return ret
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    if os.getenv("HCU_HISPARSE_STEP_TRACE"):
+        HookRegistry.register("sglang.srt.managers.scheduler.Scheduler._record_step_counters",
+                              _step_record,HookType.AROUND)
 
     for target, hook in (
         (
@@ -1072,6 +1883,62 @@ def register_hooks():
         (
             "sglang.srt.managers.overlap_utils.FutureMap.make_staged_spec_input",
             around_make_staged_spec_input,
+        ),
+        (
+            "sglang.srt.mem_cache.memory_pool.MLATokenToKVPool._create_buffers",
+            around_mla_create_buffers,
+        ),
+        (
+            "sglang.srt.mem_cache.hisparse_memory_pool.HiSparseDSATokenToKVPool.register_mapping",
+            around_hisparse_register_mapping,
+        ),
+        (
+            "sglang.srt.mem_cache.hisparse_memory_pool.HiSparseDSATokenToKVPool.set_mla_kv_buffer",
+            around_hisparse_set_mla_kv_buffer,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseCoordinator.map_last_loc_to_buffer",
+            around_map_last_loc_to_buffer,
+        ),
+        (
+            "sglang.srt.mem_cache.hisparse_memory_pool.HiSparseDSATokenToKVPool.transfer_values_on_device",
+            around_transfer_values_on_device,
+        ),
+        (
+            "sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost.backup_from_device_all_layer",
+            around_host_backup_all_layer,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseCoordinator._preload_to_device_buffer",
+            around_preload_to_device_buffer,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseCoordinator.admit_request_direct",
+            around_admit_request_direct,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.reset",
+            around_reset_victim,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.invalidate_cache",
+            around_reset_victim,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.allocate_scratch",
+            around_spec_allocate_scratch,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.free_unrotated_scratch",
+            around_spec_free_unrotated_scratch,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.clear_scratch",
+            around_spec_clear_scratch,
+        ),
+        (
+            "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.extend_owned_locs",
+            around_spec_extend_owned_locs,
         ),
     ):
         HookRegistry.register(target, hook, HookType.AROUND)

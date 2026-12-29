@@ -80,7 +80,111 @@ struct SpecMissWorkspace {
   int64_t loc_stride;
   int64_t metadata_stride;
   int64_t counter_capacity;
+#ifdef HCU_L2_KV
+  int32_t* shared;
+  int32_t layer;
+#endif
 };
+
+#ifdef HCU_L2_KV
+// Per request, all 12 DSA layers share the same 4-way victim cache.
+// Header: clock, L1 misses, L2 hits, admissions, 12 EMAs, 12 quotas,
+// 12 occupancies, 12 per-layer misses, 12 per-layer hits.
+constexpr int L2_N = HCU_L2_KV;
+constexpr int L2_HEAD = 64;
+constexpr int L2_WORDS = L2_HEAD + L2_N * (2 + 164);
+static_assert(L2_N >= 256 && (L2_N & (L2_N - 1)) == 0);
+__device__ inline int l2_key(int lid, int token) {
+  return ((lid + 1) << 26) | token;
+}
+__device__ inline int l2_set(int key) {
+  // Fold the layer bits down before multiplication, otherwise the 1024-set
+  // layout maps a given logical token in all 12 layers to the same set.
+  uint32_t h = (uint32_t(key) ^ (uint32_t(key) >> 26)) * 2654435761u;
+  return ((h ^ (h >> 16)) & (L2_N / 4 - 1)) * 4;
+}
+__device__ inline int l2_find(int* row, int lid, int token) {
+  if (token < 0 || token >= (1 << 26)) return -1;
+  int key = l2_key(lid, token);
+  int base = l2_set(key);
+  for (int j=0;j<4;++j) {
+    int slot=base+j;
+    if (row[L2_HEAD+slot]==key) {
+      atomicExch(row+L2_HEAD+L2_N+slot,row[0]);
+      atomicAdd(row+2,1);
+      atomicAdd(row+52+lid,1);
+      return slot;
+    }
+  }
+  return -1;
+}
+
+// Consumer launches only after the entire commit kernel. The old hot
+// locations now belong to scratch and cannot be recycled until we finish.
+__global__ void l2_store_victims(SpecMissWorkspace ws, const int64_t* reqs,
+    const int32_t* real, const void* kv) {
+  int b=blockIdx.x;
+  if (b>=real[0]) return;
+  int r=reqs[b], lane=threadIdx.x%64;
+  if (blockIdx.y==0 && threadIdx.x==0)
+    ws.counters[ws.counter_capacity+r]=0;
+  int* row=ws.shared+int64_t(r)*L2_WORDS;
+  int* victims=ws.metadata+r*ws.metadata_stride+8*14336;
+  const int count=min(ws.counters[r],int(ws.loc_stride));
+#ifdef HCU_HS_BUDGET
+  // Sample victims in a rotating window. Avoid filling the cache with
+  // streams of one-use victims. Budget is in KV rows, not bytes.
+  const int lid=ws.layer;
+  const int budget=min(count,min(HCU_HS_BUDGET, max(4,row[16+lid]/8)));
+  if (!budget) return;
+  const int start=(unsigned(row[0])*2654435761u)%unsigned(count);
+  for (int n=blockIdx.y*4+threadIdx.x/64;n<budget;n+=gridDim.y*4) {
+    int k=start+n;
+    if (k>=count) k-=count;
+#else
+  for (int k=blockIdx.y*4+threadIdx.x/64;k<count;k+=gridDim.y*4) {
+#endif
+    int token=victims[k];
+    int dst=-1;
+    if (lane==0 && token>=0 && token<(1<<26)) {
+      int key=l2_key(ws.layer,token), base=l2_set(key);
+      int best=-1, old=0, oldest=-1;
+      for(int j=0;j<4;++j) {
+        int sl=base+j;
+        int cur=atomicAdd(row+L2_HEAD+sl,0);
+        if(cur<0) continue;
+        if(cur==key) {best=-1;break;}
+        if(!cur) {best=sl;old=0;break;}
+        int owner=(cur>>26)-1;
+        // Prefer the oldest line of a layer over its current soft quota.
+        int age=(row[0]-atomicAdd(row+L2_HEAD+L2_N+sl,0)) & 0x0fffffff;
+        if (!age) continue;
+        if(atomicAdd(row+28+owner,0)>row[16+owner]) age+=0x10000000;
+        if(age>oldest) {best=sl;oldest=age;old=cur;}
+      }
+      if(best>=0 && atomicCAS(row+L2_HEAD+best,old,-1)==old) {
+        if(old) atomicSub(row+28+((old>>26)-1),1);
+        atomicAdd(row+28+ws.layer,1);
+        atomicAdd(row+3,1);
+        dst=best;
+      }
+    }
+    dst=hcu_hisparse_spec_shfl_i32(dst,0);
+    if(dst>=0) {
+      int src=ws.locs[r*ws.loc_stride+k];
+      if(lane<41)
+        reinterpret_cast<uint4*>(row+L2_HEAD+2*L2_N)[dst*41+lane]=
+          static_cast<const uint4*>(kv)[int64_t(src)*41+lane];
+      // Current-tick lines are pinned until the next launch. Readers run
+      // only after stream completion, so publication has no concurrent readers.
+      if(lane==0) {
+        atomicExch(row+L2_HEAD+L2_N+dst,row[0]);
+        atomicExch(row+L2_HEAD+dst,l2_key(ws.layer,token));
+      }
+    }
+  }
+}
+#endif
 
 constexpr int32_t ceil_log2_constexpr(int32_t value) {
   int32_t bits = 0;
@@ -488,6 +592,19 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
   const int64_t occ = static_cast<int64_t>(lane_id) * total_warps + global_warp;
   const int64_t rid = req_pool_indices[bid];
   const int64_t buffer_offset = rid * buffer_stride_0;
+#ifdef HCU_L2_KV
+  if (tid==0 && blockIdx.y==0) {
+    int* row=miss_workspace.shared+rid*L2_WORDS;
+    row[0]=(row[0] & 0x0fffffff)+1;
+#ifdef HCU_HS_BUDGET
+    const int lid=miss_workspace.layer;
+    // Q12 reuse score, bounded to avoid integer overflow. Reset with pool.
+    int observations=row[40+lid];
+    if (observations>0)
+      row[4+lid]=int((int64_t(row[52+lid])*4096)/observations);
+#endif
+  }
+#endif
 
   int32_t* req_device_buffer_tokens = device_buffer_tokens + buffer_offset;
   int32_t* req_device_buffer_locs = device_buffer_locs + buffer_offset;
@@ -495,7 +612,11 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
   int64_t* req_ring_hash_keys = cache_state.hash_primary + rid * cache_state.hash_stride;
   int64_t* req_ring_hash_vals = cache_state.hash_secondary + rid * cache_state.hash_stride;
   int32_t* req_cache_ref_bits = cache_state.ref_epochs + rid * cache_state.ref_epoch_stride;
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+  int32_t* req_scratch_locs = miss_workspace.locs + bid * miss_workspace.loc_stride;
+#else
   int32_t* req_scratch_locs = miss_workspace.locs + rid * miss_workspace.loc_stride;
+#endif
   int32_t* req_scratch_tokens = miss_workspace.metadata + rid * miss_workspace.metadata_stride;
   auto* req_scratch_table = reinterpret_cast<unsigned long long*>(req_scratch_tokens);
   auto* req_scratch_indices = req_scratch_table + total_occurrences;
@@ -538,6 +659,7 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
   // different speculative steps in one warp. Stable hits only need one Ring lookup.
   int32_t lookup_owner_lane = lane_id;
   bool reuse_owner_loc = false;
+#ifndef HCU_DISABLE_REUSE_POLICY
   if (total_warps <= NUM_TOP_K && NUM_TOP_K % total_warps == 0) {
     const int32_t lanes_per_step = static_cast<int32_t>(NUM_TOP_K / total_warps);
     if (lanes_per_step > 0 && NUM_STEPS * lanes_per_step <= WARP_SIZE) {
@@ -550,6 +672,7 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
     }
   }
 
+#endif
   if (needs_cache_lookup && !reuse_owner_loc) {
     cache_slot = hot_cache_lookup<HOT_BUFFER_SIZE>(
         req_ring_hash_keys, req_ring_hash_vals, cache_state.hash_size, token, req_device_buffer_tokens, hash_degraded);
@@ -572,6 +695,13 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
                 miss_idx = unique_idx;
               }
               req_compact_hash_positions[unique_idx] = hash_pos;
+#ifdef HCU_HS_PACK
+              miss_idx = unique_idx;
+#endif
+#ifdef HCU_L2_KV
+              req_scratch_tokens[8*total_occurrences+unique_idx]=-1;
+              miss_idx=unique_idx;
+#endif
               __threadfence();
               atomicExch(req_scratch_indices + hash_pos, epoch_bits | static_cast<uint32_t>(unique_idx));
               if (unique_idx < miss_workspace.loc_stride) {
@@ -605,25 +735,57 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
     loc = owner_loc;
     cache_slot = owner_cache_slot;
   }
+#ifdef HCU_HS_WAVE
+  // Only the owner needs to reference this slot. Distinct positions can
+  // still collide, so retain the epoch exchange and count only transitions.
+  const bool first = cache_slot >= 0 && !reuse_owner_loc &&
+                     mark_cache_epoch(req_cache_ref_bits + cache_slot, cache_epoch);
+  const BallotMask marks = hcu_hisparse_spec_ballot(first);
+  if (lane_id == 0 && marks) atomicAdd(req_union_hit_count, __popcll(marks));
+#else
   if (cache_slot >= 0) {
     if (mark_cache_epoch(req_cache_ref_bits + cache_slot, cache_epoch)) {
       atomicAdd(req_union_hit_count, 1);
     }
   }
+#endif
+#ifdef HCU_HS_AUDIT
+  if constexpr (NUM_STEPS == 7) {
+    const BallotMask reused = hcu_hisparse_spec_ballot(reuse_owner_loc);
+    if (!lane_id && reused && miss_workspace.metadata_stride>=10*14336+16)
+      atomicAdd(req_scratch_tokens+10*14336+6,__popcll(reused));
+  }
+#endif
   if (occ < total_occurrences) {
     req_top_k_device_locs[occ] = loc;
   }
 
 #if defined(USE_ROCM) && defined(__gfx936__) && defined(HCU_HISPARSE_IO_OVERLAP)
-  if constexpr (NUM_STEPS == 7 && NUM_TOP_K == 2048 && HOT_BUFFER_SIZE == 4096 &&
+  if constexpr (NUM_STEPS == 7 && NUM_TOP_K == 2048 &&
+                (HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
                 ITEM_SIZE_BYTES == 656 && !RecordMissPlan) {
     if (occ < total_occurrences && miss_workspace.metadata_stride >= total_occurrences * 8) {
       auto* plan = req_scratch_tokens + 5 * total_occurrences;
       const bool aligned = ((reinterpret_cast<uintptr_t>(host_cache_k) |
                              reinterpret_cast<uintptr_t>(device_buffer_k)) & 15u) == 0;
       const bool defer = copy_owner && aligned;
+#ifdef HCU_L2_KV
+      if (miss_idx>=0 && miss_idx<miss_workspace.loc_stride) {
+        plan[miss_idx] = loc;
+        reinterpret_cast<int64_t*>(plan + total_occurrences)[miss_idx] = defer ? src_loc : -1;
+        req_scratch_tokens[9*total_occurrences+miss_idx]=token;
+      }
+#else
+#ifdef HCU_HS_PACK
+      if (miss_idx >= 0 && miss_idx < miss_workspace.loc_stride) {
+        plan[miss_idx] = loc;
+        reinterpret_cast<int64_t*>(plan + total_occurrences)[miss_idx] = defer ? src_loc : -1;
+      }
+#else
       if (defer) plan[occ] = loc;
       reinterpret_cast<int64_t*>(plan + total_occurrences)[occ] = defer ? src_loc : -1;
+#endif
+#endif
       if (defer) copy_owner = false;
     }
   }
@@ -645,7 +807,9 @@ __global__ __launch_bounds__(BLOCK_SIZE) void load_cache_to_device_buffer_spec_g
       const auto src_k = static_cast<const char*>(host_cache_k) + copy_src_loc * ITEM_SIZE_BYTES;
       auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(copy_loc) * ITEM_SIZE_BYTES;
 #if defined(USE_ROCM) && defined(__gfx936__) && defined(HCU_HISPARSE_VECTOR_GATHER)
-      if constexpr (ITEM_SIZE_BYTES == 656 && HOT_BUFFER_SIZE == 4096 && NUM_TOP_K == 2048) {
+      if constexpr (ITEM_SIZE_BYTES == 656 &&
+                    (HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
+                    NUM_TOP_K == 2048) {
         if (((reinterpret_cast<uintptr_t>(src_k) | reinterpret_cast<uintptr_t>(dst_k)) & 15u) == 0) {
           if (lane_id < 41) {
             reinterpret_cast<uint4*>(dst_k)[lane_id] = reinterpret_cast<const uint4*>(src_k)[lane_id];
@@ -670,7 +834,7 @@ __device__ __forceinline__ int32_t assign_fallback_victim(
   constexpr int waves = 512 / WARP_SIZE;
   constexpr int chunks = HOT / WARP_SIZE;
   constexpr int rounds = HOT / 512;
-  static_assert(HOT == 2048 || HOT == 4096);
+  static_assert(HOT == 2048 || HOT == 4096 || HOT == 8192 || HOT == 16384);
   static_assert(WARP_SIZE == 64);
   __shared__ int32_t counts[chunks + waves];
   __shared__ int total;
@@ -696,15 +860,22 @@ __device__ __forceinline__ int32_t assign_fallback_victim(
   __syncthreads();
 
   if (wave == 0) {
-    const int value = lane < chunks ? counts[lane] : 0;
-    int sum = value;
+    constexpr int passes = (chunks + WARP_SIZE - 1) / WARP_SIZE;
+    int carry = 0;
 #pragma unroll
-    for (int delta = 1; delta < chunks; delta <<= 1) {
-      const int prev = __shfl_up(sum, delta, WARP_SIZE);
-      if (lane >= delta) sum += prev;
+    for (int p = 0; p < passes; ++p) {
+      const int idx = p * WARP_SIZE + lane;
+      const int value = idx < chunks ? counts[idx] : 0;
+      int sum = value;
+#pragma unroll
+      for (int delta = 1; delta < WARP_SIZE; delta <<= 1) {
+        const int prev = __shfl_up(sum, delta, WARP_SIZE);
+        if (lane >= delta) sum += prev;
+      }
+      if (idx < chunks) counts[idx] = carry + sum - value;
+      carry += __shfl(sum, WARP_SIZE - 1, WARP_SIZE);
     }
-    if (lane == chunks - 1) total = sum;
-    if (lane < chunks) counts[lane] = sum - value;
+    if (lane == 0) total = carry;
   }
   if (wave == 1) {
     const int value = lane < waves ? counts[chunks + lane] : 0;
@@ -761,19 +932,49 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
   const int64_t rid = req_pool_indices[bid];
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;
 #if defined(USE_ROCM) && defined(__gfx936__) && defined(HCU_HISPARSE_IO_OVERLAP)
+#ifdef HCU_HS_PACK
+  // One arrival per CTA. Keep the unique count in the low word until the
+  // final arrival. No inter-CTA spin and no race with the metadata CTA reset.
+  static_assert(NUM_STEPS == 7 && NUM_TOP_K == 2048 && !RecordMissPlan);
+  __shared__ int hs_batch_count;
+  if (threadIdx.x == 0) {
+    int* count=miss_workspace.counters + miss_workspace.counter_capacity + rid;
+    const unsigned prior=atomicAdd(count,1<<16);
+    hs_batch_count=prior & 65535;
+    if ((prior>>16)+1 == gridDim.y) atomicExch(count,0);
+  }
+  __syncthreads();
+#endif
   if (blockIdx.y != 0) {
-    if constexpr (NUM_STEPS == 7 && NUM_TOP_K == 2048 && HOT_BUFFER_SIZE == 4096 &&
+    if constexpr (NUM_STEPS == 7 && NUM_TOP_K == 2048 &&
+                  (HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
                   ITEM_SIZE_BYTES == 656 && !RecordMissPlan) {
       if (miss_workspace.metadata_stride >= total_occurrences * 8) {
         auto* plan = miss_workspace.metadata + rid * miss_workspace.metadata_stride + 5 * total_occurrences;
         auto* sources = reinterpret_cast<int64_t*>(plan + total_occurrences);
         const int wave = (blockIdx.y - 1) * 8 + threadIdx.x / WARP_SIZE;
-        for (int i = wave; i < total_occurrences; i += (gridDim.y - 1) * 8) {
+#ifdef HCU_L2_KV
+        const int copies=min(int(miss_workspace.loc_stride),
+            miss_workspace.counters[miss_workspace.counter_capacity+rid]);
+#else
+#ifdef HCU_HS_PACK
+        const int copies=min(int(miss_workspace.loc_stride),hs_batch_count);
+#else
+        constexpr int copies=total_occurrences;
+#endif
+#endif
+        for (int i = wave; i < copies; i += (gridDim.y - 1) * 8) {
           const int64_t entry = hcu_hisparse_spec_shfl_i64(lane_id == 0 ? sources[i] : 0, 0);
           if (entry >= 0) {
             const int dst = plan[i];
-            if (lane_id < 41) {
               const auto* src_ptr = static_cast<const uint4*>(host_cache_k) + entry * 41;
+#ifdef HCU_L2_KV
+              int* row=miss_workspace.shared+rid*L2_WORDS;
+              int hit=lane_id==0 ? l2_find(row,miss_workspace.layer,plan[4*total_occurrences+i]) : -1;
+              hit=hcu_hisparse_spec_shfl_i32(hit,0);
+              if(hit>=0) src_ptr=reinterpret_cast<const uint4*>(row+L2_HEAD+2*L2_N)+hit*41;
+#endif
+            if (lane_id < 41) {
               auto* dst_ptr = static_cast<uint4*>(device_buffer_k) + int64_t(dst) * 41;
               dst_ptr[lane_id] = src_ptr[lane_id];
             }
@@ -796,7 +997,11 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
   int64_t* req_ring_hash_keys = cache_state.hash_primary + rid * cache_state.hash_stride;
   int64_t* req_ring_hash_vals = cache_state.hash_secondary + rid * cache_state.hash_stride;
   int32_t* req_cache_ref_bits = cache_state.ref_epochs + rid * cache_state.ref_epoch_stride;
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+  int32_t* req_scratch_locs = miss_workspace.locs + bid * miss_workspace.loc_stride;
+#else
   int32_t* req_scratch_locs = miss_workspace.locs + rid * miss_workspace.loc_stride;
+#endif
   int32_t* req_scratch_tokens = miss_workspace.metadata + rid * miss_workspace.metadata_stride;
   const auto* req_scratch_table = reinterpret_cast<const unsigned long long*>(req_scratch_tokens);
   auto* req_scratch_indices = reinterpret_cast<unsigned long long*>(req_scratch_tokens) + total_occurrences;
@@ -812,7 +1017,11 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
   uint32_t next_scratch_epoch = (packed_scratch_generation & SCRATCH_EPOCH_MASK) + 1;
   next_scratch_epoch = next_scratch_epoch > SCRATCH_EPOCH_MASK ? 1 : next_scratch_epoch;
   const int32_t scratch_epoch = static_cast<int32_t>(next_scratch_epoch);
+#if defined(HCU_HS_PACK) && defined(USE_ROCM) && defined(__gfx936__)
+  const int32_t miss_count = hs_batch_count;
+#else
   const int32_t miss_count = *req_work_count;
+#endif
   const int32_t union_hit_count = *req_union_hit_count;
   const bool scratch_overflow = miss_count > miss_workspace.loc_stride;
   const int64_t compact_iterations = (miss_count + blockDim.x - 1) / blockDim.x;
@@ -836,9 +1045,15 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
   }
   __syncthreads();
 #if defined(USE_ROCM) && defined(__gfx936__) && defined(HCU_HISPARSE_REUSE)
-  constexpr bool reuse_shape = HOT_BUFFER_SIZE == 4096 && NUM_STEPS == 7 && NUM_TOP_K == 2048 && ITEM_SIZE_BYTES == 656;
+  constexpr bool reuse_shape =
+      (HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
+      NUM_STEPS == 7 && NUM_TOP_K == 2048 && ITEM_SIZE_BYTES == 656;
+#ifdef HCU_DISABLE_REUSE_POLICY
+  constexpr bool reuse = false;
+#else
   const bool reuse = reuse_shape && !s_use_union_clock && !scratch_overflow && blockDim.x == 512;
-  __shared__ uint16_t candidates[reuse_shape ? 4096 : 1];
+#endif
+  __shared__ uint16_t candidates[reuse_shape ? HOT_BUFFER_SIZE : 1];
   __shared__ int cold_count, warm_count;
   if (reuse && threadIdx.x == 0) cold_count = warm_count = 0;
 #else
@@ -850,7 +1065,13 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
     // recent speculative working set and avoid replaying four LRU passes.
     if (!scratch_overflow) {
       for (int32_t slot = threadIdx.x; slot < HOT_BUFFER_SIZE; slot += blockDim.x) {
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+        if (reuse) {
+          req_cache_ref_bits[slot] = req_cache_ref_bits[slot] == cache_epoch ? -1 : 0;
+        }
+#else
         req_cache_ref_bits[slot] = reuse && req_cache_ref_bits[slot] == cache_epoch ? -1 : 0;
+#endif
       }
     }
     __syncthreads();
@@ -861,8 +1082,10 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
     constexpr int64_t admission_step = NUM_STEPS > APPROX_ADMISSION_STEPS ? NUM_STEPS - APPROX_ADMISSION_STEPS : 0;
     int64_t admission_start = admission_step * NUM_TOP_K;
 #if defined(USE_ROCM) && defined(__gfx936__) && !defined(HCU_HISPARSE_SINGLE_ROW)
-    if constexpr (HOT_BUFFER_SIZE == 4096 && NUM_TOP_K == 2048 && NUM_STEPS == 7 && ITEM_SIZE_BYTES == 656) {
-      if (!scratch_overflow) admission_start = (NUM_STEPS - 2) * NUM_TOP_K;
+    if constexpr ((HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
+                  NUM_TOP_K == 2048 && NUM_STEPS == 7 && ITEM_SIZE_BYTES == 656) {
+      constexpr int64_t admit_steps = HOT_BUFFER_SIZE == 4096 ? 2 : (HOT_BUFFER_SIZE == 8192 ? 4 : 7);
+      if (!scratch_overflow) admission_start = (NUM_STEPS - admit_steps) * NUM_TOP_K;
     }
 #endif
     for (int64_t occ = admission_start + threadIdx.x; occ < total_occurrences; occ += blockDim.x) {
@@ -905,7 +1128,7 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
   if (reuse) {
     const int lane = threadIdx.x % WARP_SIZE;
     const BallotMask below = (BallotMask{1} << lane) - 1;
-    for (int slot = threadIdx.x; slot < 4096; slot += 512) {
+    for (int slot = threadIdx.x; slot < HOT_BUFFER_SIZE; slot += 512) {
       const int ref = req_cache_ref_bits[slot];
       const BallotMask cold = hcu_hisparse_spec_ballot(ref == 0);
       const BallotMask warm = hcu_hisparse_spec_ballot(ref == -1);
@@ -917,17 +1140,29 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
       lo = __shfl(lo, 0, WARP_SIZE);
       hi = __shfl(hi, 0, WARP_SIZE);
       if (ref == 0) candidates[lo + __popcll(cold & below)] = slot;
-      if (ref == -1) candidates[4095 - hi - __popcll(warm & below)] = slot;
+      if (ref == -1) candidates[(HOT_BUFFER_SIZE - 1) - hi - __popcll(warm & below)] = slot;
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+      if (ref == -1) req_cache_ref_bits[slot] = cache_epoch;
+#else
       if (ref == -1) req_cache_ref_bits[slot] = 0;
+#endif
     }
     __syncthreads();
   }
 #endif
   for (int64_t iteration = 0; iteration < compact_iterations; ++iteration) {
+#ifdef HCU_HS_SAFE
+    if (iteration && s_use_union_clock) __syncthreads();
+#endif
     const int64_t compact_idx = threadIdx.x + iteration * blockDim.x;
     bool copy_owner = false;
     int64_t copy_src_loc = -1;
     int32_t copy_dst_loc = -1;
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+    bool admit_copy_owner = false;
+    int32_t admit_src_loc = -1;
+    int32_t admit_dst_loc = -1;
+#endif
     int64_t hash_pos = -1;
     int32_t token = -1;
     int32_t unique_idx = -1;
@@ -950,8 +1185,12 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
 
 #if defined(USE_ROCM) && defined(__gfx936__) && defined(HCU_HISPARSE_REUSE)
         if (reuse && rotate_compact) {
-          const int rank = (compact_entry >> COMPACT_HASH_BITS) & 4095;
-          victim = candidates[rank < cold_count ? rank : 4095 - (rank - cold_count)];
+          const int rank = (compact_entry >> COMPACT_HASH_BITS) & (HOT_BUFFER_SIZE - 1);
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+          victim = rank < cold_count ? candidates[rank] : -1;
+#else
+          victim = candidates[rank < cold_count ? rank : (HOT_BUFFER_SIZE - 1) - (rank - cold_count)];
+#endif
         } else
 #endif
         if ((direct_overflow || rotate_compact) && s_use_union_clock) {
@@ -974,7 +1213,15 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
             }
           }
           if (victim >= 0) {
+#ifdef HCU_HS_SAFE
+            // A previous wave may still be claiming fallback victims from
+            // a later partition. Publish the reservation atomically and
+            // retry through the existing fallback if its epoch changed.
+            if (atomicExch(req_cache_ref_bits + victim, cache_epoch)==cache_epoch)
+              victim = -1;
+#else
             req_cache_ref_bits[victim] = cache_epoch;
+#endif
           }
         } else if (direct_overflow || rotate_compact) {
           const int32_t scratch_capacity = static_cast<int32_t>(miss_workspace.loc_stride);
@@ -1004,16 +1251,22 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
     // Ring partitions are disjoint. Mark their direct choices before the rare
     // fallback probes globally for a partition that had no available slot.
 #if defined(USE_ROCM) && defined(__gfx936__) && !defined(HCU_HISPARSE_LEGACY_VICTIM)
-    if ((HOT_BUFFER_SIZE == 2048 || HOT_BUFFER_SIZE == 4096) && !scratch_overflow && blockDim.x == 512 &&
-        (!s_use_union_clock || union_hit_count >= HOT_BUFFER_SIZE / 2)) {
-      const bool pending = rotate_compact && victim < 0;
-      if (!reuse && __syncthreads_or(pending)) {
-        const int fallback = assign_fallback_victim<HOT_BUFFER_SIZE == 4096 ? 4096 : 2048>(
-            req_cache_ref_bits, cache_epoch, clock_cursor, pending);
-        if (pending) victim = fallback;
-        __syncthreads();
+    bool used_fast_fallback = false;
+    if constexpr (HOT_BUFFER_SIZE == 2048 || HOT_BUFFER_SIZE == 4096 ||
+                  HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) {
+      if (!scratch_overflow && blockDim.x == 512 &&
+          (!s_use_union_clock || union_hit_count >= HOT_BUFFER_SIZE / 2)) {
+        used_fast_fallback = true;
+        const bool pending = rotate_compact && victim < 0;
+        if (!reuse && __syncthreads_or(pending)) {
+          const int fallback = assign_fallback_victim<HOT_BUFFER_SIZE>(
+              req_cache_ref_bits, cache_epoch, clock_cursor, pending);
+          if (pending) victim = fallback;
+          __syncthreads();
+        }
       }
-    } else
+    }
+    if (!used_fast_fallback)
 #endif
     {
       __syncthreads();
@@ -1042,11 +1295,23 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
         const int32_t new_loc = direct_overflow ? old_loc : req_scratch_locs[unique_idx];
         if (new_loc >= 0 && old_loc >= 0) {
           const int32_t old_token = req_device_buffer_tokens[victim];
+#ifdef HCU_L2_KV
+          if (rotate_compact) req_scratch_tokens[8*total_occurrences+unique_idx] = old_token;
+#endif
           req_device_buffer_tokens[victim] = token;
           req_cache_ref_bits[victim] = cache_epoch;
           if (rotate_compact) {
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+            // M2 Shared Scratch: keep req_device_buffer_locs[victim] (old_loc) and
+            // global shared req_scratch_locs[unique_idx] (new_loc) permanently fixed.
+            // Copy 656B KV on-device HBM->HBM from scratch -> victim slot.
+            admit_src_loc = new_loc;
+            admit_dst_loc = old_loc;
+            admit_copy_owner = true;
+#else
             req_device_buffer_locs[victim] = new_loc;
             req_scratch_locs[unique_idx] = old_loc;
+#endif
           } else {
             const auto epoch_bits = static_cast<unsigned long long>(static_cast<uint32_t>(scratch_epoch)) << 32;
             atomicExch(req_scratch_indices + hash_pos, epoch_bits | static_cast<uint32_t>(old_loc));
@@ -1087,6 +1352,33 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
       }
       copy_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
     }
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+    BallotMask admit_mask = hcu_hisparse_spec_ballot(admit_copy_owner);
+    while (admit_mask != 0) {
+      const int owner_lane = first_set_lane(admit_mask);
+      const int32_t a_src = hcu_hisparse_spec_shfl_i32(admit_src_loc, owner_lane);
+      const int32_t a_dst = hcu_hisparse_spec_shfl_i32(admit_dst_loc, owner_lane);
+      if (a_src >= 0 && a_dst >= 0) {
+        const auto src_v = static_cast<const char*>(device_buffer_k) + static_cast<int64_t>(a_src) * ITEM_SIZE_BYTES;
+        auto dst_v = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(a_dst) * ITEM_SIZE_BYTES;
+#if defined(USE_ROCM) && defined(__gfx936__) && defined(HCU_HISPARSE_VECTOR_GATHER)
+        if constexpr (ITEM_SIZE_BYTES == 656) {
+          if (((reinterpret_cast<uintptr_t>(src_v) | reinterpret_cast<uintptr_t>(dst_v)) & 15u) == 0) {
+            if (lane_id < 41) {
+              reinterpret_cast<uint4*>(dst_v)[lane_id] = reinterpret_cast<const uint4*>(src_v)[lane_id];
+            }
+          } else {
+            transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_v, dst_v);
+          }
+        } else
+#endif
+        {
+          transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_v, dst_v);
+        }
+      }
+      admit_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
+    }
+#endif
   }
 
   __syncthreads();
@@ -1124,10 +1416,49 @@ __global__ __launch_bounds__(512) void load_cache_to_device_buffer_spec_commit_k
   __syncthreads();
   if (threadIdx.x == 0) {
     miss_workspace.counters[rid] = miss_count;
+#ifdef HCU_KV_REPORT
+    // Reserved tail, disjoint from the largest 7 x 2048 union and IO plan.
+    // One writer per live request, no atomics on the per-token path.
+    if (miss_workspace.metadata_stride >= 10*14336+16) {
+      int* ctr = req_scratch_tokens + 10*14336;
+      if constexpr (NUM_STEPS == 1) {
+        ctr[0]++; ctr[1]+=miss_count; ctr[2]+=union_hit_count;
+      }
+#ifdef HCU_HISPARSE_REUSE
+      if constexpr (NUM_STEPS == 7) {
+        ctr[3]++; ctr[4]+=miss_count; ctr[5]+=union_hit_count;
+      }
+#endif
+    }
+#endif
+#ifdef HCU_L2_KV
+    int* row=miss_workspace.shared+rid*L2_WORDS;
+    int layer=miss_workspace.layer;
+    row[1]+=miss_count;
+    row[40+layer]+=miss_count;
+#ifdef HCU_L2_FIXED
+    for(int j=0;j<12;++j) row[16+j]=L2_N/12+(j<L2_N%12);
+#else
+#ifdef HCU_HS_BUDGET
+    // Read hit totals after the IO CTAs finish (in the next gather).
+    // Avoid concurrent reads here; the per-layer score is updated there.
+    (void)layer;
+#else
+    row[4+layer]=(7*row[4+layer]+miss_count+4)/8;
+#endif
+    int sum=0;
+    for(int j=0;j<12;++j) sum+=row[4+j]+64;
+    for(int j=0;j<12;++j) {
+      row[16+j]=L2_N*(row[4+j]+64)/sum;
+    }
+#endif
+#endif
     if constexpr (RecordMissPlan) {
       miss_count_out[bid] = miss_count;
     }
+#if !defined(HCU_L2_KV) && !defined(HCU_HS_PACK)
     *req_work_count = 0;
+#endif
     *req_union_hit_count = 0;
     *req_scratch_generation =
         static_cast<int32_t>(static_cast<uint32_t>(scratch_epoch) | (s_hash_degraded != 0 ? HASH_DEGRADED_FLAG : 0));
@@ -1163,7 +1494,11 @@ void load_cache_to_device_buffer_spec(
     int64_t page_size,
     tvm::ffi::TensorView miss_src_out,
     tvm::ffi::TensorView miss_dst_out,
-    tvm::ffi::TensorView miss_count_out) {
+    tvm::ffi::TensorView miss_count_out
+#ifdef HCU_L2_KV
+    , tvm::ffi::TensorView shared_kv, int64_t ordinal
+#endif
+    ) {
   using namespace host;
 
   static_assert(NUM_STEPS >= 1 && NUM_STEPS <= 8, "HiSparse speculative swap requires 1-8 steps.");
@@ -1182,6 +1517,12 @@ void load_cache_to_device_buffer_spec(
   const int64_t ring_hash_size = cache_index.shape()[2];
   RuntimeCheck(
       ring_hash_size > 0 && (ring_hash_size & (ring_hash_size - 1)) == 0, "ring hash capacity must be a power of two.");
+#ifdef HCU_HISPARSE_SHARED_SCRATCH
+  RuntimeCheck(
+      scratch_locs.ndim() == 2 && scratch_locs.shape()[0] >= bs && scratch_locs.shape()[1] > 0,
+      "shared scratch_locs must have shape [>= batch, scratch_capacity].");
+  const int64_t num_request_slots = cache_index.shape()[0];
+#else
   RuntimeCheck(
       scratch_locs.ndim() == 2 && scratch_locs.shape()[1] > 0,
       "speculative scratch_locs must have shape [num_requests, scratch_capacity].");
@@ -1189,6 +1530,7 @@ void load_cache_to_device_buffer_spec(
   RuntimeCheck(
       cache_index.shape()[0] >= num_request_slots,
       "speculative cache_index request capacity is smaller than scratch_locs.");
+#endif
   RuntimeCheck(
       cache_policy.ndim() == 2 && cache_policy.shape()[0] >= num_request_slots + 1 &&
           cache_policy.shape()[1] >= HOT_BUFFER_SIZE,
@@ -1251,7 +1593,18 @@ void load_cache_to_device_buffer_spec(
       scratch_state_ptr,
       scratch_stride_0,
       scratch_state_stride_0,
-      num_request_slots};
+      num_request_slots
+#ifdef HCU_L2_KV
+      ,static_cast<int32_t*>(shared_kv.data_ptr()),static_cast<int32_t>(ordinal)
+#endif
+      };
+#ifdef HCU_L2_KV
+  static_assert(NUM_STEPS==7 && NUM_TOP_K==2048 && ITEM_SIZE_BYTES==656 && !RecordMissPlan);
+  RuntimeCheck(ordinal>=0 && ordinal<12 && shared_kv.ndim()==2 &&
+               shared_kv.shape()[0]>=num_request_slots && shared_kv.shape()[1]==L2_WORDS &&
+               shared_kv.strides()[0]==L2_WORDS && shared_kv.strides()[1]==1 &&
+               scratch_state_stride_0>=10*total_occurrences,"invalid L2 layout");
+#endif
   auto cuda_device = SymbolicDevice{};
   cuda_device.set_options<kDLCUDA>();
   TensorMatcher({bs}).with_dtype<int64_t>().with_device(cuda_device).verify(req_pool_indices);
@@ -1261,9 +1614,17 @@ void load_cache_to_device_buffer_spec(
 
   const uint32_t tiles = static_cast<uint32_t>((total_occurrences + BLOCK_SIZE - 1) / BLOCK_SIZE);
 #if defined(HCU_HISPARSE_IO_OVERLAP)
-  constexpr bool wide = BLOCK_SIZE == 64 && HOT_BUFFER_SIZE == 4096 && NUM_STEPS == 7 &&
-                        NUM_TOP_K == 2048 && ITEM_SIZE_BYTES == 656;
+  constexpr bool wide = BLOCK_SIZE == 64 &&
+                        (HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
+                        NUM_STEPS == 7 && NUM_TOP_K == 2048 && ITEM_SIZE_BYTES == 656;
+#ifdef HCU_HS_MAP
+  // 256 waves x 8 lanes per step = 2048 positions, 56 / 64 lanes used.
+  // The identical position in each subsequent step has the same wave id.
+  static_assert(HCU_HS_MAP==256 || HCU_HS_MAP==512 || HCU_HS_MAP==1024);
+  const uint32_t gather_tiles = wide ? HCU_HS_MAP : tiles;
+#else
   const uint32_t gather_tiles = wide && bs == 1 ? 768 : tiles;
+#endif
 #else
   const uint32_t gather_tiles = tiles;
 #endif
@@ -1299,9 +1660,16 @@ void load_cache_to_device_buffer_spec(
 
   uint32_t commit_tiles = 1;
 #if defined(HCU_HISPARSE_IO_OVERLAP)
-  if constexpr (NUM_STEPS == 7 && NUM_TOP_K == 2048 && HOT_BUFFER_SIZE == 4096 &&
+  if constexpr (NUM_STEPS == 7 && NUM_TOP_K == 2048 &&
+                (HOT_BUFFER_SIZE == 4096 || HOT_BUFFER_SIZE == 8192 || HOT_BUFFER_SIZE == 16384) &&
                 ITEM_SIZE_BYTES == 656 && !RecordMissPlan) {
-    if (scratch_state_stride_0 >= total_occurrences * 8) commit_tiles = 25;
+    if (scratch_state_stride_0 >= total_occurrences * 8) {
+#ifdef HCU_HS_CTA
+      commit_tiles = 1 + HCU_HS_CTA;
+#else
+      commit_tiles = 25;
+#endif
+    }
   }
 #endif
   LaunchKernel(dim3(static_cast<uint32_t>(bs), commit_tiles), 512, device)
@@ -1332,6 +1700,15 @@ void load_cache_to_device_buffer_spec(
           buffer_stride_0,
           host_stride,
           plan_stride);
+#ifdef HCU_L2_KV
+#ifdef HCU_HS_BUDGET
+  LaunchKernel(dim3(static_cast<uint32_t>(bs),(HCU_HS_BUDGET+3)/4),256,device)(
+#else
+  LaunchKernel(dim3(static_cast<uint32_t>(bs),64),256,device)(
+#endif
+      l2_store_victims,miss_workspace,static_cast<const int64_t*>(req_pool_indices.data_ptr()),
+      static_cast<const int32_t*>(num_real_reqs.data_ptr()),device_buffer_k.data_ptr());
+#endif
 }
 
 }  // namespace sglang
