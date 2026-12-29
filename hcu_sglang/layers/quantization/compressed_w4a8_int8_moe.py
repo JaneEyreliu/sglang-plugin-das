@@ -160,6 +160,15 @@ def _channel_moe(config, weight):
             scheme.humming_ll = get_deepep_mode().is_low_latency() and (
                 role == "decode" or (role == "null" and dispatcher.is_deepep())
             )
+            if (
+                scheme.humming_ll
+                and dispatcher.is_deepep()
+                and role == "decode"
+                and os.environ.get("SGLANG_HCU_GLM54_NATIVE_DECODE") == "1"
+            ):
+                from .glm_loop_humming_mega import GlmLoopHummingMega
+
+                return GlmLoopHummingMega(config, weight)
             # Cross-LSA decode packs BF16 transport into masked INT8 rows
             # on receipt. The expert math stays W4A8.
             if dispatcher.is_mori() and role == "decode" and get_deepep_mode().is_normal():

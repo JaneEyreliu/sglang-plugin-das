@@ -400,7 +400,7 @@
     "hcu_sglang/layers/quantization/compressed_w4a8_int8_moe.py": {
       "_glm_loop_ep": "60747d83ec8b2e6612b63a6a8a0311f74710fa3720265b6fa33d9dfee321000f",
       "is_glm_loop_w4a8_ep": "bc40fa6ef0b4ba197314b46957eef813040f9bfad9dc638058f5c32b3e68cc45",
-      "_channel_moe": "fd1a6a7d78fa443358bb1e3f7dd8ff8d44c98b985b6ed092c38659de86201a4c",
+      "_channel_moe": "928b889816f33bdd1b26940fe5e6c268874ddbd82e2820d8c17228ded767ea6f",
       "GlmLoopW4A8Int8EPMoE": "721387c8bb54ce846706f5f1af3c2765f49777ff6fd5ed0ab8271202ca9d5e13",
       "GlmLoopW4A8Int8EPMoE.create_moe_runner": "cc52c6ad2705ae75791559b990c1f32050ee0dcc3c636fbbcec90f2d3b1f39eb",
       "GlmLoopW4A8Int8EPMoE.get_marlin_quant_info": "2303eb9467e24fdc4eb65799d57636e94f5408615d2f573b5973c0210d7d4194",
@@ -465,7 +465,7 @@
       "forward": "d45c74598e67bef4d342bd3c533f52590ff7a8d137e6b2f5dd939277e9d9c1dd"
     },
     "hcu_sglang/glm54/ops.py": {
-      "launch": "42da0d37444dd091bf01b870e10f54e5b8090472089000b1396e74d14cbaeb85",
+      "launch": "b84d8e6377bc6b161a17551b4ca38d268f7bdd4ad7bae7441fc7b2b6ddf9eddf",
       "slots": "53973050de567d79b0fa35ce217c82d8d1e864d5b8ead90583deac5918c7d1a8",
       "_uk_stream": "4c0b04588638ec037624477bc4c3ba52d0bc62240a56fae61feba18bb3365b74",
       "_UKCall": "474376b235672fe03992d989ac01dc0617b0d830c54726e875e2c72c2b0a81d3",
@@ -489,7 +489,7 @@
       "_trace_counts": "4aa042849f1ffea4889ed757da596d93ceb8b987888cb6e308f08ef617a48ce3",
       "start_trace": "fa960d7a6bcefd42da8c67eb0bb3a0714ca997dfd1bd4ec9a24d319a45463e32",
       "stop_trace": "4a0485aa9ec294286f592a4c66e939b881d2dc55bcbe12aad4593c5a77d1e41a",
-      "glm_top2048": "b4b2f30c90d26b29520d1a3dbabfcca0c0e8b5b5196eca0e464246089736447d"
+      "glm_top2048": "604a79139943e2996837d20ba9b976e6f9b4286d66ba4c551fa61ae284a682cd"
     },
     "hcu_sglang/layers/norm_current.py": {
       "rms_forward_hip": "56b4128fb36cfe477d090da1df8547796765947a49aec7c93a33d7007c907e17"
@@ -499,8 +499,8 @@
     },
     "hcu_sglang/layers/quantization/glm_loop_humming_mega.py": {
       "_prefill_split": "6decf973176acda4ecf5d8027f0c3f3318925230100b82e79efd002772e5e16a",
-      "_reserve": "926365670e04e2011d0654249131ec05a740677178437842620c4f2c558b081c",
-      "_forward": "61b87a92b285418ba5af1de49035a34c78f533d588d734c20a1fd68f8f49e29d",
+      "_reserve": "22e5cf2182d80f1d5f654657baa202e63020e4e56786841f71802d0c0f8b39b0",
+      "_forward": "2b160163404103947bc420d06dc71a9d0dee9998777d943b446813bd9852f41b",
       "_SkewStep": "6c58b56b6222ddee6baf6b48b0d65366d842d635200e99333dcdf8f977c46bc3",
       "_prefill_binary": "d19361a82bc1242be9373322cf9b735e355093dde8aec6526612019a0bc2d924",
       "_SkewSink": "ece00d571dbb1cb51f6658be2813847d0b8cc38f9f6bc11509ddfc13e9629802",
@@ -508,14 +508,14 @@
       "register_hooks": "cbb5af981a473024513ad21ff1c3ecb99c87f96c86bdcf3e0bc21d2036b6e8f7"
     },
     "hcu_sglang/layers/quantization/glm_loop_humming_w8a8.py": {
-      "_QLora": "d1b4fbc677a2231112962e0fccda60517109125ff61ad9aa783bbe62f80ac4e7",
+      "_QLora": "39e05cc1ea8b30c59f04fd41e8397027d605ea99cc05bb1aa43eb94c99a7caf7",
       "qlora_scope": "d701b623d8fb200dae59efbc775c9300d67f0153282c3bc445ca80b8cc0a4db6",
-      "try_qlora_norm": "b12876d9dd8af1da8a494ddbbdc8e0adbf864e62b47bbbdf2aff01d182aaf7de",
+      "try_qlora_norm": "2862c2a67f6aa7e7032c187dc54f8fe1e2da3a031d556aa4ba08f2f61bc645d3",
       "take_qlora_input": "fab4895aac9abc66316c798766d250f8639ae83043c9316439b8265911497f88"
     },
     "hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py": {
       "_born_fp8_active": "2dd9a6bff174a6c60e082152946e301e3c3cb10ee0ec51fc1686a06e17aff57f",
-      "forward_absorb_prepare": "98f2e69a45e88c82c91941534558c8d57c13c952fe82b0d1f7ea17fcd2999d74",
+      "forward_absorb_prepare": "f5ae9ac77705e0dce421c688b0aa55c5649e7f2e6df060644e39e6c64b89ca3b",
       "forward_absorb_core": "d8dd234243331380ced2503013eaa5c3fff697800e33727d47a58ca1321e02f6"
     },
     "hcu_sglang/glm54/draft_prefill.py": {

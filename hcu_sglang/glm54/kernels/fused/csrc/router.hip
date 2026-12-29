@@ -71,7 +71,13 @@ DEV bool route(const float *logits, const float *bias, float *values, i64 *ids,
 }
 
 
-DEV void checked_route(const float4 *x, const float4 *w, const float *bias,
+DEV float4 expand4(ushort4 v) {
+    return make_float4(to_fp32(v.x), to_fp32(v.y), to_fp32(v.z), to_fp32(v.w));
+}
+DEV float4 expand4(float4 v) { return v; }
+
+template <class X>
+DEV void checked_route(const X *x, const float4 *w, const float *bias,
                        float *values, i64 *ids, float *scratch, int r, float scale) {
     u32 marked = 0;
     if (!route<true>(scratch+r*256,bias,values+r*8,ids+r*8,scale,&marked)) return;
@@ -82,7 +88,7 @@ DEV void checked_route(const float4 *x, const float4 *w, const float *bias,
             int e=part+4*(__ffsll(mask)-1);
             double sum=0;
             for(int i=lane;i<1536;i+=64) {
-                float4 a=x[size_t(r)*1536+i], b=w[e*1536+i];
+                float4 a=expand4(x[size_t(r)*1536+i]), b=w[e*1536+i];
                 sum+=double(a.x)*b.x+double(a.y)*b.y;
                 sum+=double(a.z)*b.z+double(a.w)*b.w;
             }
@@ -99,11 +105,6 @@ DEV void checked_route(const float4 *x, const float4 *w, const float *bias,
 // Each CTA computes one whole column for four rows. Only the last producer
 // routes a tile. Other CTAs never wait. The counter belongs to this invocation
 // (zero on entry and exit), and is never shared by concurrent graphs.
-DEV float4 expand4(ushort4 v) {
-    return make_float4(to_fp32(v.x), to_fp32(v.y), to_fp32(v.z), to_fp32(v.w));
-}
-DEV float4 expand4(float4 v) { return v; }
-
 struct RowMask {
     const u8 *valid;
     const void *count;
@@ -326,3 +327,7 @@ extern "C" int run_router_masked(const float4 *x, const float4 *w, const float *
         return hipErrorInvalidValue;
     return hipGetLastError();
 }
+
+#ifdef GLM54_ROUTER_K8
+#include "router_k8.cuh"
+#endif

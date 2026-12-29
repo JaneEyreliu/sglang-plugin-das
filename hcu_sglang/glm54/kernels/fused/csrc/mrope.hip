@@ -24,7 +24,8 @@ template<int group>
 __global__ __launch_bounds__(256) void wave1_mrope_store(
     const i64 *loc, const u16 *x, const u16 *k, const u16 *q,
     const i64 *coords, const void *trig, const i64 *axes, u16 *result,
-    u8 *pool, int heads, int flags, int npos, int slots, i64 x_row, i64 k_row) {
+    u8 *pool, int heads, int flags, int npos, int slots, i64 x_row, i64 k_row,
+    i64 qr, i64 qh, i64 dst_head) {
     const int row = blockIdx.x, t = threadIdx.x, d = t % 32;
     float cs=1.f, sn=0.f;
     bool skip = false;
@@ -38,8 +39,8 @@ __global__ __launch_bounds__(256) void wave1_mrope_store(
         sn = flags&2 ? rounded(static_cast<const float*>(trig)[off+32]) : to_fp32(static_cast<const u16*>(trig)[off+32]);
         if (bad) { cs=1.f; sn=0.f; }
         for (int h=t/32; h<heads; h+=8) {
-            size_t i=(size_t(row)*heads+h)*64;
-            rotate_pair(q+i,result+i,d,flags&4,cs,sn,flags&8);
+            rotate_pair(q + row * qr + h * qh, result + (i64(row) * heads + h) * dst_head,
+                        d, flags&4, cs, sn, flags&8);
         }
     }
     i64 slot=loc[row];
@@ -81,11 +82,24 @@ __global__ __launch_bounds__(256) void wave1_mrope_store(
 extern "C" int run_rope(const i64 *loc,const u16 *x,const u16 *k,const u16 *q,
         const i64 *coords,const void *trig,const i64 *axes,u16 *result,u8 *pool,
         int heads,int flags,int npos,int slots,int rows,int group,hipStream_t stream) {
-#define RUN(G) wave1_mrope_store<G><<<rows,256,0,stream>>>(loc,x,k,q,coords,trig,axes,result,pool,heads,flags,npos,slots,512,64)
+#define RUN(G) wave1_mrope_store<G><<<rows,256,0,stream>>>(loc,x,k,q,coords,trig,axes,result,pool,heads,flags,npos,slots,512,64,i64(heads)*64,64,64)
     if (group==128) { RUN(128); }
     else if (group==32) { RUN(32); }
     else if (!group) { RUN(0); }
     else return hipErrorInvalidValue;
+    return hipGetLastError();
+}
+
+extern "C" int run_rope_joined(const i64 *loc, const u16 *x, const u16 *k, const u16 *q,
+        const i64 *coords, const void *trig, const i64 *axes, u16 *result, u8 *pool,
+        int heads, int flags, int npos, int slots, int rows, i64 qr, i64 qh, i64 kr,
+        hipStream_t stream) {
+    if (!loc || !x || !k || !q || !coords || !trig || !result || !pool ||
+        rows <= 0 || heads <= 0 || npos <= 0 || slots <= 0 || qh < 64 || qr / heads < qh ||
+        kr < 64 || qr > INT64_MAX / rows / 2 || kr > INT64_MAX / rows / 2 ||
+        ((uintptr_t(x) | uintptr_t(pool)) & 3)) return hipErrorInvalidValue;
+    wave1_mrope_store<128><<<rows, 256, 0, stream>>>(loc, x, k, q, coords, trig, axes,
+        result, pool, heads, flags, npos, slots, 512, kr, qr, qh, 576);
     return hipGetLastError();
 }
 
@@ -96,7 +110,7 @@ extern "C" int run_store_g128(const i64 *loc, const u16 *x, const u16 *k, u8 *po
         x_row > INT64_MAX / rows / 2 || k_row > INT64_MAX / rows / 2)
         return hipErrorInvalidValue;
     wave1_mrope_store<128><<<rows,256,0,stream>>>(loc, x, k, nullptr, nullptr, nullptr,
-        nullptr, nullptr, pool, 0, flags, 0, slots, x_row, k_row);
+        nullptr, nullptr, pool, 0, flags, 0, slots, x_row, k_row, 0, 0, 0);
     return hipGetLastError();
 }
 

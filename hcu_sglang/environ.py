@@ -81,6 +81,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
     "SGLANG_HCU_COMPACT_SWIGLU_QUANT": (EnvBool, False),
     "SGLANG_HCU_FUSE_INDEXER_GATE_PROJ": (EnvBool, False),
+    "SGLANG_HCU_GLM54_JOINED_UK": (EnvBool, False),
+    "SGLANG_HCU_GLM54_QKV_RMS": (EnvBool, False),
     "SGLANG_HCU_FUSE_ROUTER_MASK": (EnvBool, False),
     "SGLANG_HCU_FUSE_MLA_PREFIX": (EnvBool, False),
     "SGLANG_HCU_TOPK_SEGMENTED": (EnvBool, False),

@@ -93,7 +93,34 @@ def _target(backend, layer, loc):
     return None
 
 
-def rotate_store(attn, batch, positions, q_nope, q, k_nope, k):
+def joined_uk(batch, x, weight, q, k):
+    from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+        effective_forward_mode,
+    )
+
+    mode = effective_forward_mode(batch)
+    rows, heads, width = x.shape
+    if not (
+        (mode.is_decode() or mode.is_target_verify() or mode.name in ("DRAFT_EXTEND", "DRAFT_EXTEND_V2"))
+        and rows and heads and width in (128, 192)
+        and q is not None and k is not None
+        and q.shape == (rows, heads, 64) and k.shape == (rows, 1, 64)
+        and weight.shape == (heads, width, 512)
+        and x.dtype == weight.dtype == q.dtype == k.dtype == torch.bfloat16
+        and x.device == q.device == k.device == weight.device
+        and x.stride(-1) == q.stride(-1) == k.stride(-1) == 1
+        and q.stride(1) >= 64 and q.stride(0) >= heads * q.stride(1)
+        and k.stride(0) >= 64
+        and x.is_cuda and glm54.gfx938(x.device) and not torch.compiler.is_compiling()
+        and hasattr(ops.lib("mrope"), "run_rope_joined")
+    ):
+        return None
+    joined = x.new_empty((rows, heads, 576))
+    torch.bmm(x.transpose(0, 1), weight, out=joined[..., :512].transpose(0, 1))
+    return joined
+
+
+def rotate_store(attn, batch, positions, q_nope, q, k_nope, k, *, joined=None):
     from sglang.srt.layers.attention.dsa import dsa_loop
     from sglang.srt.mem_cache.memory_pool import KVWriteLoc
     from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -156,6 +183,7 @@ def rotate_store(attn, batch, positions, q_nope, q, k_nope, k):
         pool,
         128,
         q=q,
+        joined=joined,
         coords=positions,
         trig=rot.cos_sin_cache,
         axes=axes,
@@ -165,7 +193,7 @@ def rotate_store(attn, batch, positions, q_nope, q, k_nope, k):
     )
     if effective_forward_mode(batch).is_context_parallel_extend():
         return PrefillQWithStoredKV(q_nope, rotated)
-    return PrefillQWithStoredKV(torch.cat((q_nope, rotated), dim=-1))
+    return PrefillQWithStoredKV(_joined_query(q_nope, rotated))
 
 
 def store(backend, layer, loc, k, k_rope, *, prefill=False):

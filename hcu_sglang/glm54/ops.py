@@ -42,8 +42,10 @@ def launch(module, symbol, tensors, *args):
         if module == "qlora_rms_int8" and index == 0:
             strided_q = True
         if module == "mrope":
-            strided_q = (symbol == "run_store_g128" and index in (1, 2)) or (
-                symbol == "run_cp_mrope" and index in (0, 1)
+            strided_q = (
+                (symbol == "run_rope_joined" and index in (2, 3, 7))
+                or (symbol == "run_store_g128" and index in (1, 2))
+                or (symbol == "run_cp_mrope" and index in (0, 1))
             )
         if t is not None and (
             t.device != device or (not strided_q and not t.is_contiguous())
@@ -266,6 +268,7 @@ def rope(
     group,
     *,
     q=None,
+    joined=None,
     coords=None,
     trig=None,
     axes=None,
@@ -275,6 +278,8 @@ def rope(
     strided=False,
 ):
     rows = loc.numel()
+    if joined is not None and q is None:
+        raise ValueError("Missing rotary input for joined query")
     if not (
         group in (0, 32, 128)
         and pool.is_contiguous()
@@ -337,6 +342,28 @@ def rope(
         )
         heads, npos = q.size(1), trig.size(0)
         coords = coords.long().contiguous()
+        if joined is not None:
+            if not (
+                group == 128 and heads > 0 and joined.shape == (rows, heads, 576)
+                and joined.dtype == q.dtype and joined.is_contiguous()
+                and q.stride(2) == 1 and q.stride(1) >= 64
+                and q.stride(0) >= heads * q.stride(1)
+                and k.shape in ((rows, 1, 64), (rows, 64))
+                and k.stride(-1) == 1 and k.stride(0) >= 64
+                and all(
+                    not torch._C._overlaps(joined, t)
+                    for t in (loc, x, k, pool, q, coords, trig, axes) if t is not None
+                )
+            ):
+                raise ValueError("GLM54 joined query layout")
+            result = joined[..., 512:]
+            launch(
+                "mrope", "run_rope_joined",
+                (loc.long().contiguous(), x.contiguous(), k, q, coords, trig, axes, result, pool),
+                heads, flags + 16 * skip_zero, npos, pool.numel() // 656, rows,
+                ct.c_int64(q.stride(0)), ct.c_int64(q.stride(1)), ct.c_int64(k.stride(0)),
+            )
+            return result
         q = q.contiguous()
         result = torch.empty_like(q)
     launch(
@@ -456,6 +483,36 @@ def prefill_split(nope, rotary, a, b, i, j, scale):
         keep,
     )
     return out, lse
+
+
+def qkv_rms_int8(packed, weight, kv_weight, eps, kv_eps):
+    from . import gfx938
+
+    if packed.ndim != 2:
+        return None
+    rows = packed.size(0)
+    if not (
+        packed.shape == (rows, 2624) and rows > 0
+        and weight.shape == (2048,) and kv_weight.shape == (512,)
+        and all(
+            t.dtype == torch.bfloat16 and t.device == packed.device
+            and t.is_contiguous() and t.data_ptr() % 16 == 0
+            for t in (packed, weight, kv_weight)
+        )
+        and all(math.isfinite(e) and e > 0 for e in (eps, kv_eps))
+        and packed.is_cuda and gfx938(packed.device)
+        and hasattr(lib("qlora_rms_int8"), "qkv_rms_int8")
+    ):
+        return None
+    norm = packed.new_empty((rows, 2048))
+    q = torch.empty_like(norm, dtype=torch.int8)
+    scales = packed.new_empty((rows, 1), dtype=torch.float32)
+    kv = packed.new_empty((rows, 512))
+    launch(
+        "qlora_rms_int8", "qkv_rms_int8", (packed, weight, kv_weight, norm, q, scales, kv),
+        rows, ct.c_float(eps), ct.c_float(kv_eps),
+    )
+    return (norm, q, scales), kv
 
 
 def qlora_rms_int8(x, weight, eps):

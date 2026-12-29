@@ -182,12 +182,31 @@ def _reserve(layer):
     parallel = get_parallel()
     group = parallel.moe_ep_group
     spec_cfg = get_spec()
-    if (
-        get_disagg().disaggregation_mode not in ("null", "prefill")
-        or parallel.nnodes != 1
+    role = get_disagg().disaggregation_mode
+    decode = role == "decode"
+    if decode:
+        from humming.ops.hip_megamoe import HummingMegaMoEDecodeWorkspace
+
+        if (
+            not get_deepep_mode().is_low_latency()
+            or parallel.enable_prefill_cp
+            or parallel.attn_dp_size != group.world_size
+            or (layer.hidden_size, layer.intermediate_size_per_partition, layer.top_k)
+            != (6144, 2048, 8)
+            or not get_schedule().max_running_requests
+            or os.environ.get("SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO") == "1"
+        ):
+            raise ValueError("Native GLM-5.4 Decode requires DP=EP, LL, explicit request capacity and separate shared experts")
+    elif (
+        role not in ("null", "prefill")
         or not parallel.enable_prefill_cp
         or parallel.cp_strategy != "interleave"
         or parallel.attn_cp_size != group.world_size
+        or not get_deepep_mode().is_normal()
+    ):
+        raise ValueError("Humming MegaMoE requires normal interleave CP prefill")
+    if (
+        parallel.nnodes != 1
         or parallel.tp_size != group.world_size
         or parallel.pp_size != 1
         or layer.moe_tp_size != 1
@@ -209,12 +228,11 @@ def _reserve(layer):
         or get_exec().moe.ep_num_redundant_experts
         or use_aiter()
         or not get_moe_a2a_backend().is_deepep()
-        or not get_deepep_mode().is_normal()
         or layer.moe_runner_config.swiglu_limit is not None
         or layer.should_fuse_routed_scaling_factor_in_topk
     ):
         raise ValueError(
-            "Humming MegaMoE requires single-node TP=CP=EP prefill, normal, separate shared and external scaling"
+            "Humming MegaMoE requires single-node TP=EP, separate shared and external scaling"
         )
     device = layer.w13_weight_packed.device
     if (
@@ -226,7 +244,10 @@ def _reserve(layer):
             "Reserve the Humming IPC arena on HIP before capture and KV sizing"
         )
     plan = getattr(group, "_hcu_glm_humming_plan", None)
-    if plan is None:
+    if decode:
+        requests = max(1, get_schedule().max_running_requests // parallel.attn_dp_size)
+        capacity = requests * (spec_cfg.speculative_num_draft_tokens or 1)
+    elif plan is None:
         capacity, budget = _prefill_budget(
             group, device, parallel.enable_dsa_cache_layer_split, get_schedule()
         )
@@ -241,6 +262,23 @@ def _reserve(layer):
         capacity=capacity,
     )
     spec.validate()
+    if decode:
+        if plan is None:
+            plan = HummingMegaMoEDecodeWorkspace(
+                group.device_group,
+                device,
+                control_group=group.cpu_group,
+                num_experts=spec.num_experts,
+                topk=spec.topk,
+                hidden=spec.hidden,
+                inter=spec.inter,
+                capacity=spec.capacity,
+            )
+            group._hcu_glm_humming_plan = plan
+            logger.info("Reserved Humming Decode rank=%s spec=%s", group.rank_in_group, spec)
+        if plan.spec != spec or plan.device != device or plan.arena.role != role:
+            raise RuntimeError("Incompatible Humming Decode IPC plan")
+        return plan
     if plan is None:
         overlap, split_options = _prefill_split(HummingMegaMoEPrefillWorkspace.forward)
         spec, ipc, local = _fit_prefill_spec(spec, budget)
@@ -326,11 +364,20 @@ class GlmLoopHummingMega(GlmLoopW4A8Int8EPMoE):
 def _forward(original, layer, hidden_states, topk_output):
     if not isinstance(getattr(layer, "scheme", None), GlmLoopHummingMega):
         return original(layer, hidden_states, topk_output)
+    plan = getattr(layer, "_hcu_humming_plan", None)
+    if layer._hcu_w4a8_converted and getattr(getattr(plan, "arena", None), "role", None) == "decode":
+        return plan.forward(
+            hidden_states,
+            topk_output.topk_ids,
+            topk_output.topk_weights,
+            (layer.w13_weight_packed, layer.w13_weight_scale[:, 0]),
+            (layer.w2_weight_packed, layer.w2_weight_scale[:, 0]),
+            routed_scale=1.0,
+        )
     if not layer._hcu_w4a8_converted or torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "Humming prefill requires finalized weights and eager execution"
         )
-    plan = layer._hcu_humming_plan
     if not getattr(layer, "_hcu_mega_seen", False):
         logger.info(
             "Humming N32 forward rank=%s layer=%s local_tokens=%s",

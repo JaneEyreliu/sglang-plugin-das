@@ -1060,6 +1060,27 @@ static int launch(const float *scores, const int *lengths, const int *starts,
     return hipGetLastError();
 }
 
+__global__ void glm_map_topk(Rows p) {
+    for (u32 i = threadIdx.x; i < K; i += blockDim.x)
+        p.emit(blockIdx.x, i, p.out[size_t(blockIdx.x) * K + i]);
+}
+
+extern "C" int map_exact_topk(int *out, const int *requests, const int *pages,
+                              int rows, int page_rows, int page_cols, int64_t page_stride,
+                              int page_size, hipStream_t stream) {
+    Rows p{};
+    p.out = out;
+    p.requests = requests;
+    p.pages = pages;
+    p.page_rows = page_rows;
+    p.page_cols = page_cols;
+    p.page_stride = page_stride;
+    p.page_size = page_size;
+    p.mode = 1;
+    glm_map_topk<<<rows, 256, 0, stream>>>(p);
+    return hipGetLastError();
+}
+
 extern "C" int topk_v3(const float *scores, const int *lengths, const int *starts,
                     const int *offsets, const int *requests, const int *pages,
                     int *out, int *raw, u32 *counts, u32 *ws, size_t bytes,

@@ -28,6 +28,7 @@ class _QLora:
     projection: object
     source: torch.Tensor
     outputs: tuple | None = None
+    kv: tuple | None = None
 
 
 _qlora = ContextVar("glm_loop_qlora", default=None)
@@ -71,9 +72,42 @@ def qlora_scope(attn, batch, x):
         _qlora.reset(token)
 
 
+def prepare_qkv_norm(state, packed, kv_norm, kv_source):
+    from sglang.srt.layers.layernorm import is_batch_invariant_mode_enabled
+
+    from hcu_sglang.glm54.ops import qkv_rms_int8
+
+    if (
+        type(kv_norm) is not type(state.norm)
+        or kv_norm._forward_pre_hooks or kv_norm._forward_hooks
+        or is_batch_invariant_mode_enabled()
+    ):
+        return False
+    result = qkv_rms_int8(
+        packed, state.norm.weight, kv_norm.weight,
+        state.norm.variance_epsilon, kv_norm.variance_epsilon,
+    )
+    if result is None:
+        return False
+    state.outputs, kv = result
+    state.kv = kv_norm, kv_source, kv
+    return True
+
+
 def try_qlora_norm(norm, x):
     state = _qlora.get()
-    if state is None or state.norm is not norm or state.source is not x or state.outputs is not None:
+    if state is None:
+        return None
+    if state.kv is not None:
+        kv_norm, kv_source, result = state.kv
+        if norm is kv_norm and x is kv_source:
+            state.kv = None
+            return result
+    if state.norm is not norm or state.source is not x:
+        return None
+    if state.kv is not None:
+        return state.outputs[0]
+    if state.outputs is not None:
         return None
     from hcu_sglang.glm54.ops import qlora_rms_int8
 

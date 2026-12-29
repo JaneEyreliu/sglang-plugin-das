@@ -1,12 +1,16 @@
 import ctypes as ct
+import os
 
 import torch
 
 from . import gfx938
 from .ops import launch, lib
 
+ROUTER_K8 = os.environ.get("SGLANG_HCU_GLM54_ROUTER_K8", "0") == "1"
+K8_SPLITS = 12
 
-def fused(x, w, bias, prefill, scale, *, mask=None, count=None):
+
+def fused(x, w, bias, prefill, scale, *, mask=None, count=None, workspace=None):
     from sglang.srt.environ import envs
 
     rows = x.size(0)
@@ -21,6 +25,54 @@ def fused(x, w, bias, prefill, scale, *, mask=None, count=None):
         and x.data_ptr() % 16 == 0
     ):
         raise ValueError("FP32 GLM router tensor contract")
+    if (
+        ROUTER_K8
+        and not prefill
+        and rows > 4
+        and x.is_cuda
+        and gfx938(x.device)
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and bias.is_contiguous()
+        and (mask is not None or count is None)
+        and (
+            mask is None
+            or (
+                mask.dtype == torch.bool
+                and mask.device == x.device
+                and mask.shape == (rows,)
+                and mask.is_contiguous()
+            )
+        )
+        and ((rows + 31) // 32) * 16 * K8_SPLITS
+        <= torch.cuda.get_device_properties(x.device).multi_processor_count
+        * (6 if x.dtype == torch.bfloat16 else 3)
+        and hasattr(lib("router"), "run_router_k8")
+    ):
+        elements = rows * 256 * K8_SPLITS
+        if workspace is None:
+            workspace = x.new_empty((elements,), dtype=torch.float32)
+        if (
+            workspace.dtype != torch.float32
+            or workspace.device != x.device
+            or not workspace.is_contiguous()
+            or workspace.numel() < elements
+        ):
+            raise ValueError("GLM54 Router K8 requires a private FP32 workspace")
+        weights = x.new_empty((rows, 8), dtype=torch.float32)
+        ids = x.new_empty((rows, 8), dtype=torch.int64)
+        logits = x.new_empty((rows, 256), dtype=torch.float32)
+        launch(
+            "router",
+            "run_router_k8",
+            (x, w, bias, weights, ids, logits, workspace, mask),
+            rows,
+            x.element_size(),
+            K8_SPLITS,
+            ct.c_size_t(workspace.nbytes),
+            ct.c_float(scale),
+        )
+        return weights, ids, logits
     x = x.float().contiguous()
     weights = x.new_empty((rows, 8))
     ids = x.new_empty((rows, 8), dtype=torch.int64)
