@@ -263,7 +263,11 @@ class HYV4FlashDFly(nn.Module):
         forward_batch: ForwardBatch,
     ) -> None:
         num_rows = input_ids.shape[0]
-        width = self.dfly_config.block_size
+        av = getattr(self.state, "verification", None)
+        width = av.width if av is not None else self.dfly_config.block_size
+        if width == 1:
+            self.candidates_out[:num_rows].copy_(input_ids)
+            return
         bs = num_rows // width
         req_pool_indices = forward_batch.req_pool_indices[:bs]
         backend = get_attn_backend()
@@ -372,6 +376,10 @@ class HYV4FlashDFly(nn.Module):
             backend.dfly_fp8_tokens_per_request = fp8_tokens_per_request
             backend.dfly_flashmla_kv_topk = prev_dfly_kv_topk
             backend.dfly_hisparse_pretranslated = prev_hisparse_pretranslated
+        if getattr(self.state, "adaptive", None) is not None:
+            drafts = self.state.adaptive.propose(req_pool_indices, drafts)
+        elif getattr(self.state, "repeat_streak", None) is not None:
+            drafts = self.state.repeat_candidates(req_pool_indices, block_ids[:, :1], drafts)
         block_ids[:, 1:] = drafts
         self.candidates_out[:num_rows].copy_(input_ids)
 
@@ -400,30 +408,46 @@ class HYV4FlashDFly(nn.Module):
         hidden = self.norm(hidden + residual).view(bs, width, -1)
         previous = block_ids[:, 0]
         drafts = []
+        av = getattr(self.state, "verification", None)
+        confidence = [] if av is not None else None
         for step in range(width - 1):
             corrected = self.hidden_correction(
                 hidden[:, step + 1], self.embed_tokens(previous)
             )
-            previous = self._greedy(corrected)
+            previous = self._greedy(corrected, confidence)
             drafts.append(previous)
+        if av is not None:
+            av.current = torch.stack(confidence, dim=1)
         return torch.stack(drafts, dim=1)
 
-    def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
+    def _greedy(self, hidden: torch.Tensor, confidence=None) -> torch.Tensor:
         head = self.lm_head
         shard = head.shard_indices
         weight = head.weight[: shard.num_org_elements]
         from hcu_sglang.speculative_dfly.fused_top1 import local_greedy
 
-        local_max, local_arg = local_greedy(hidden, weight)
+        if confidence is None:
+            local_max, local_arg = local_greedy(hidden, weight)
+        else:
+            logits = torch.mm(hidden, weight.T, out_dtype=torch.float32)
+            local_max, local_arg = logits.max(-1)
+            log_z = torch.logsumexp(logits, -1)
         local_ids = local_arg + shard.org_vocab_start_index
         tp_group = getattr(head, "tp_group", get_parallel().tp_group)
         if tp_group is None or tp_group.world_size == 1:
+            if confidence is not None:
+                confidence.append((local_max - log_z).exp())
             return local_ids
         rows = hidden.shape[0]
         maxes = local_max.new_empty((tp_group.world_size * rows,))
         ids = local_ids.new_empty((tp_group.world_size * rows,))
         tp_group.all_gather_into_tensor(maxes, local_max.contiguous())
         tp_group.all_gather_into_tensor(ids, local_ids.contiguous())
+        if confidence is not None:
+            partitions = torch.empty_like(maxes)
+            tp_group.all_gather_into_tensor(partitions, log_z.contiguous())
+            global_z = torch.logsumexp(partitions.view(-1, rows), dim=0)
+            confidence.append((maxes.view(-1, rows).amax(0) - global_z).exp())
         best = maxes.view(-1, rows).argmax(dim=0)
         return ids.view(-1, rows).gather(0, best[None]).squeeze(0)
 

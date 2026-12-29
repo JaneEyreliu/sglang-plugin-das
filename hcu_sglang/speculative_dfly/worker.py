@@ -38,6 +38,20 @@ from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 logger = logging.getLogger(__name__)
 
 
+def resolve_dfly_fallbacks(*, eligible):
+    from sglang.srt.environ import envs
+
+    if not eligible:
+        return False, False, False
+    ngram = envs.SGLANG_HY4_DFLY_NGRAM_FALLBACK
+    ar = envs.SGLANG_HY4_DFLY_AR_FALLBACK
+    if ngram.is_set() or ar.is_set():
+        return ngram.get(), ar.get(), False
+    if envs.SGLANG_HY4_DFLY_ADAPTIVE.get():
+        return True, True, False
+    return False, False, envs.SGLANG_HY4_DFLY_REPEAT_FALLBACK.get()
+
+
 class DFlyWorkerV2(BaseSpecWorker):
     def __init__(
         self,
@@ -122,14 +136,44 @@ class DFlyWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
         config = self.dfly_config
+        ngram, ar, repeat = resolve_dfly_fallbacks(
+            eligible=self._simulate_acceptance is None and not getattr(self.dfly, "is_formal", False)
+        )
+        from sglang.srt.environ import envs
+        from .utils import DFlyVerification
+
+        av_enabled = envs.SGLANG_HY4_DFLY_ADAPTIVE_VERIFY.get()
+        options = (envs.SGLANG_HY4_DFLY_AV_BUDGET.get(), envs.SGLANG_HY4_DFLY_AV_TRACE.get(),
+                   envs.SGLANG_HY4_DFLY_AV_COSTS.get()) if av_enabled else ()
+        if torch.distributed.is_initialized():
+            group = get_parallel().tp_group.cpu_group
+            flags = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(flags, (ngram, ar, repeat, av_enabled, options), group=group)
+            if len(set(flags)) != 1:
+                raise ValueError("DFLY fallback settings must match across TP/DP ranks")
+        logger.info("DFLY fallback: ngram=%s ar=%s repeat=%s", ngram, ar, repeat)
         self.state = DFlyRequestState(
+            adaptive_width=self.block_size if ngram or ar else 0,
+            ngram_enabled=ngram,
+            ar_enabled=ar,
             pool_size=req_to_token_pool.req_to_token.shape[0],
+            repeat_fallback=repeat,
             hidden_size=self.model_runner.model_config.hidden_size,
             num_layers=config.num_layers,
             target_topk=config.target_index_topk,
             dtype=self.model_runner.dtype,
             device=self.device,
         )
+        if av_enabled:
+            if (not self.server_args.disable_cuda_graph or self.server_args.enable_hisparse
+                    or self._simulate_acceptance is not None or getattr(self.dfly, "is_formal", False)
+                    or get_disagg().disaggregation_mode != "null" or repeat):
+                raise ValueError("DFLY adaptive verify requires eager standalone Flash without HiSparse, simulation or legacy repeat")
+            self.state.verification = DFlyVerification(
+                req_to_token_pool.req_to_token.shape[0], self.block_size, self.device
+            )
+            self.state.verification.configure(*options, rows=self._max_rows // self.block_size)
+            logger.info("DFLY AV full target reference, budget=%d calibrated=%s", options[0], bool(options[2]))
         draft_rows_topk = (
             ((config.draft_index_topk + 63) // 64) * 64
             if os.getenv("SGLANG_HY4_DFLY_FLASHMLA_KV", "1") == "1"
@@ -328,6 +372,9 @@ class DFlyWorkerV2(BaseSpecWorker):
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             return self._forward_prefill(batch, on_publish)
+        policy = getattr(getattr(self, "state", None), "adaptive", None)
+        if policy is not None and policy.ar_enabled and self._adaptive_vote(batch):
+            return self._forward_ar(batch, on_publish)
         if batch.forward_mode.is_idle():
             return self._forward_idle(batch, on_publish)
         if (
@@ -336,6 +383,83 @@ class DFlyWorkerV2(BaseSpecWorker):
         ):
             return self._forward_pd_first_decode(batch, on_publish)
         return self._forward_decode(batch, on_publish)
+
+    def _admit(self, av, req, force=False):
+        parallel = get_parallel()
+        return av.distribute(req, parallel.tp_group, parallel.attn_dp_rank,
+                             parallel.attn_dp_size, force)
+
+    def _adaptive_vote(self, batch):
+        state = self.state.adaptive
+        if batch.forward_mode.is_idle():
+            vote = torch.full((), 2, dtype=torch.int32, device=self.device)
+        elif (not isinstance(batch.spec_info, DFlashDraftInputV2)
+              or batch.return_logprob or batch.has_grammar
+              or self.model_runner.hisparse_coordinator is not None
+              or (batch.sampling_info is not None and not batch.sampling_info.is_all_greedy)):
+            vote = torch.zeros((), dtype=torch.int32, device=self.device)
+        else:
+            vote = (state.remaining[batch.req_pool_indices] > 0).all().int()
+        group = get_parallel().tp_group
+        if group.world_size > 1:
+            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group.device_group)
+        return vote.item() == 1
+
+    def _forward_ar(self, batch, on_publish):
+        from copy import copy
+
+        step = copy(batch)
+        step.spec_info = None
+        step.can_run_decode_cuda_graph = False
+        idle = batch.forward_mode.is_idle()
+        if not idle:
+            batch.seq_lens.record_stream(torch.cuda.current_stream())
+            step.input_ids = batch.spec_info.bonus_tokens.long()
+            step.out_cache_loc = assign_extend_cache_locs_func(
+                req_pool_indices=batch.req_pool_indices,
+                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                start_offset=batch.seq_lens, end_offset=batch.seq_lens + 1,
+                batch_size=len(batch.seq_lens), draft_token_num=1, device=self.device,
+            )
+            step.seq_lens = batch.seq_lens + 1
+            step.seq_lens_cpu = step.seq_lens.cpu()
+            step.seq_lens_sum = int(step.seq_lens_cpu.sum())
+        with torch.profiler.record_function("DFLY_ADAPTIVE_AR"):
+            result = self.target_worker.forward_batch_generation(
+                step, capture_hidden_mode=CaptureHiddenMode.LAST, is_verify=True
+            )
+        if idle:
+            bonus = torch.empty(0, dtype=torch.long, device=self.device)
+            lengths = bonus
+        else:
+            lengths = step.seq_lens
+            output = result.logits_output
+            if batch.sampling_info is not None:
+                apply_dflash_verify_logits_adjustments(
+                    next_token_logits=output.next_token_logits,
+                    sampling_info=batch.sampling_info, draft_token_num=1,
+                )
+            bonus = output.next_token_logits.argmax(-1)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, bonus)
+            bs = len(lengths)
+            self.state.write(
+                req_pool_indices=batch.req_pool_indices, hidden=output.hidden_states[:bs],
+                topk=self._topk_capture[:, :bs], preserve_adaptive=True,
+            )
+            output.hidden_states = None
+            self.state.adaptive.advance(
+                batch.req_pool_indices, step.input_ids[:, None], torch.zeros_like(bonus), bonus, ar=True
+            )
+        if on_publish is not None:
+            on_publish(lengths)
+        result.next_draft_input = make_draft_input_v2(bonus_tokens=bonus, new_seq_lens=lengths)
+        result.next_token_ids = bonus
+        result.accept_lens = torch.ones_like(bonus, dtype=torch.int32)
+        result.speculative_num_draft_tokens = 1
+        result.speculative_output_stride = 1
+        result.num_non_draft_tokens_per_req = 1
+        result.new_seq_lens = lengths
+        return result
 
     def _forward_prefill(self, batch: ScheduleBatch, on_publish):
         result = self.target_worker.forward_batch_generation(
@@ -434,6 +558,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         return result
 
     def _forward_idle(self, batch, on_publish):
+        av = getattr(getattr(self, "state", None), "verification", None)
+        width = av.width if av is not None else self.block_size
         plan = getattr(self.model_runner, "dfly_phase_plan", None)
         if plan is not None and plan.is_seed_graph:
             return self._forward_seed_idle(batch, on_publish)
@@ -444,10 +570,12 @@ class DFlyWorkerV2(BaseSpecWorker):
             verify_input = DFlashVerifyInput(
                 draft_token=torch.empty((0,), dtype=torch.int64, device=self.device),
                 positions=torch.empty((0,), dtype=torch.int64, device=self.device),
-                draft_token_num=self.block_size,
+                draft_token_num=width,
                 custom_mask=None,
                 capture_hidden_mode=CaptureHiddenMode.FULL,
             )
+            if av is not None:
+                verify_input.dfly_width = width
             forward_batch, _ = verify_input.prepare_for_verify(batch, self._target_worker)
             self._target_worker.forward_batch_generation(
                 batch=None,
@@ -455,6 +583,8 @@ class DFlyWorkerV2(BaseSpecWorker):
                 is_verify=True,
                 skip_attn_backend_init=True,
             )
+        if av is not None:
+            self._admit(av, None)
         next_draft_input = make_draft_input_v2(
             bonus_tokens=torch.empty((0,), dtype=torch.int64, device=self.device),
             new_seq_lens=torch.empty((0,), dtype=torch.int64, device=self.device),
@@ -466,7 +596,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             next_token_ids=torch.empty((0,), dtype=torch.int64, device=self.device),
             accept_lens=torch.empty((0,), dtype=torch.int32, device=self.device),
             next_draft_input=next_draft_input,
-            speculative_num_draft_tokens=self.block_size,
+            speculative_num_draft_tokens=width,
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
@@ -507,8 +637,18 @@ class DFlyWorkerV2(BaseSpecWorker):
             raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch")
         batch.seq_lens.record_stream(torch.cuda.current_stream())
         bs = len(batch.seq_lens)
-        width = self.block_size
+        av = getattr(getattr(self, "state", None), "verification", None)
+        width = av.width if av is not None else self.block_size
         prefix_lens = batch.seq_lens
+        use_repeat = getattr(getattr(self, "state", None), "repeat_streak", None) is not None
+        if use_repeat:
+            greedy = batch.sampling_info is None or batch.sampling_info.is_all_greedy
+            if not greedy:
+                self.state.repeat_streak[batch.req_pool_indices] = 0
+        adaptive = getattr(getattr(self, "state", None), "adaptive", None)
+        if adaptive is not None and batch.sampling_info is not None and not batch.sampling_info.is_all_greedy:
+            adaptive.reset(batch.req_pool_indices)
+            adaptive = None
         verify_forward_batch = self._prepare_verify(batch, draft_input)
         target_out = self.target_worker.forward_batch_generation(
             batch=None, forward_batch=verify_forward_batch, is_verify=True
@@ -518,6 +658,14 @@ class DFlyWorkerV2(BaseSpecWorker):
         num_correct_drafts, bonus = self._accept(
             batch, draft_input, candidates, logits_output.next_token_logits
         )
+        if av is not None:
+            force = (batch.return_logprob or batch.has_grammar or adaptive is not None or
+                     (batch.sampling_info is not None and not batch.sampling_info.is_all_greedy))
+            admitted = self._admit(av, batch.req_pool_indices, force)
+            if av.trace:
+                logger.info("DFLY_AV rank=%d rows=%s", get_parallel().attn_dp_rank,
+                            torch.stack((batch.req_pool_indices, admitted, num_correct_drafts), 1).tolist())
+            num_correct_drafts, bonus = av.limit(candidates, num_correct_drafts, bonus, admitted)
         out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
         coordinator = (
             getattr(batch, "hisparse_coordinator", None)
@@ -545,7 +693,22 @@ class DFlyWorkerV2(BaseSpecWorker):
                 batch, logits_output, out_tokens.reshape(-1), chain_stride=width
             )
         source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
+        if use_repeat and greedy:
+            streak = self.state.next_streak(batch.req_pool_indices, candidates, num_correct_drafts, bonus)
+        if av is not None:
+            if batch.sampling_info is None or batch.sampling_info.is_all_greedy:
+                valid = torch.ones_like(num_correct_drafts, dtype=torch.bool)
+                if adaptive is not None and adaptive.ngram_enabled:
+                    valid = adaptive.prediction[batch.req_pool_indices, 0] < 0
+                av.observe(batch.req_pool_indices, num_correct_drafts, valid, admitted)
+            else:
+                av.current = None
+                av.reset(batch.req_pool_indices)
+        if adaptive is not None:
+            adaptive.advance(batch.req_pool_indices, candidates, num_correct_drafts, bonus)
         self._commit_state(batch, logits_output.hidden_states, source_rows)
+        if use_repeat and greedy:
+            self.state.repeat_streak[batch.req_pool_indices] = streak
         logits_output.hidden_states = None
         return GenerationBatchResult(
             logits_output=logits_output,
@@ -565,7 +728,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2
     ) -> ForwardBatch:
         bs = len(batch.seq_lens)
-        width = self.block_size
+        av = getattr(getattr(self, "state", None), "verification", None)
+        width = av.width if av is not None else self.block_size
         block_ids = torch.full(
             (bs, width),
             self.dfly_config.mask_token_id,
@@ -573,7 +737,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             device=self.device,
         )
         block_ids[:, 0] = draft_input.bonus_tokens
-        positions = batch.seq_lens.to(torch.int64)[:, None] + self._block_offsets
+        positions = batch.seq_lens.to(torch.int64)[:, None] + self._block_offsets[:width]
         batch.out_cache_loc = assign_extend_cache_locs_func(
             req_pool_indices=batch.req_pool_indices,
             req_to_token=self.model_runner.req_to_token_pool.req_to_token,
@@ -598,6 +762,8 @@ class DFlyWorkerV2(BaseSpecWorker):
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
+        if av is not None:
+            verify_input.dfly_width = width
         seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
         if seq_lens_cpu is not None:
             batch.seq_lens_cpu = seq_lens_cpu + width
@@ -640,7 +806,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
-                draft_token_num=self.block_size,
+                draft_token_num=candidates.shape[1],
             )
         if (
             sampling_info is not None
@@ -662,6 +828,8 @@ class DFlyWorkerV2(BaseSpecWorker):
             return num_correct_drafts, bonus
         target_predict = torch.argmax(next_token_logits, dim=-1).view(candidates.shape)
         self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+        if candidates.shape[1] == 1:
+            return torch.zeros_like(target_predict[:, 0], dtype=torch.int32), target_predict[:, 0]
         return compute_dflash_correct_drafts_and_bonus(
             candidates=candidates, target_predict=target_predict
         )
@@ -671,6 +839,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
             hidden=hidden_states[source_rows],
             topk=self._topk_capture[:, source_rows],
+            preserve_adaptive=True,
         )
         target = self.model_runner.model
         hasher = getattr(getattr(target, "language_model", target).model, "engram_hasher", None)

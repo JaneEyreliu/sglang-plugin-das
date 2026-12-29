@@ -55,6 +55,14 @@ def apply_qwen36_serve_defaults() -> None:
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_HY4_DFLY_ADAPTIVE_VERIFY": (EnvBool, False),
+    "SGLANG_HY4_DFLY_AV_BUDGET": (EnvInt, -1),
+    "SGLANG_HY4_DFLY_AV_TRACE": (EnvBool, False),
+    "SGLANG_HY4_DFLY_AV_COSTS": (EnvStr, ""),
+    "SGLANG_HY4_DFLY_NGRAM_FALLBACK": (EnvBool, False),
+    "SGLANG_HY4_DFLY_AR_FALLBACK": (EnvBool, False),
+    "SGLANG_HY4_DFLY_REPEAT_FALLBACK": (EnvBool, False),
+    "SGLANG_HY4_DFLY_ADAPTIVE": (EnvBool, False),
     "SGLANG_HY4_DFLY_PD_SEED": (EnvBool, False),
     "SGLANG_HY4_DEEPGEMM_GATE_FIXED_CONFIG": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),

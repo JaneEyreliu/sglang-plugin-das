@@ -1121,7 +1121,9 @@ class DeepseekSparseAttnBackend(
         forward_mode = effective_forward_mode(forward_batch)
 
         if forward_mode.is_target_verify():
-            draft_token_num = self.speculative_num_draft_tokens
+            draft_token_num = getattr(
+                getattr(forward_batch, "spec_info", None), "dfly_width", self.speculative_num_draft_tokens
+            )
         else:
             draft_token_num = 0
 
@@ -1185,25 +1187,25 @@ class DeepseekSparseAttnBackend(
             max_seqlen_q = 1
             cu_seqlens_q = torch.arange(
                 0,
-                batch_size * self.speculative_num_draft_tokens + 1,
+                batch_size * draft_token_num + 1,
                 1,
                 dtype=torch.int32,
                 device=device,
             )
-            extend_seq_lens_cpu = [self.speculative_num_draft_tokens] * batch_size
+            extend_seq_lens_cpu = [draft_token_num] * batch_size
             forward_batch.extend_seq_lens_cpu = extend_seq_lens_cpu
 
             seqlens_expanded = seqlens_expand_triton(
                 torch.full(
-                    (batch_size,), self.speculative_num_draft_tokens,
+                    (batch_size,), draft_token_num,
                     dtype=torch.int32, device=device,
                 ),
                 cache_seqlens_int32,
-                self.speculative_num_draft_tokens * batch_size,
-                self.speculative_num_draft_tokens,
+                draft_token_num * batch_size,
+                draft_token_num,
             )
             page_table = torch.repeat_interleave(
-                page_table, repeats=self.speculative_num_draft_tokens, dim=0
+                page_table, repeats=draft_token_num, dim=0
             )
         elif forward_mode.is_draft_extend_v2():
             if forward_batch.extend_prefix_lens_cpu is None:
@@ -1489,7 +1491,9 @@ class DeepseekSparseAttnBackend(
             )
             kv_len = seq_len
             if effective_forward_mode(forward_batch).is_target_verify():
-                kv_len += self.speculative_num_draft_tokens
+                kv_len += getattr(
+                    getattr(forward_batch, "spec_info", None), "dfly_width", self.speculative_num_draft_tokens
+                )
             seq_lens_expanded = torch.arange(
                 kv_len - extend_seq_len + 1,
                 kv_len + 1,
