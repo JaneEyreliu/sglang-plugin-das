@@ -142,17 +142,10 @@ def transfer_worker(
                     kv_chunk.room,
                     registration_error,
                 )
-                self.record_failure(kv_chunk.room, registration_error)
-                self.update_status(kv_chunk.room, KVPoll.Failed)
-                for req in reqs_to_be_processed:
-                    if not req.is_dummy:
-                        self.sync_status_to_decode_endpoint(
-                            req.endpoint,
-                            req.dst_port,
-                            req.room,
-                            KVPoll.Failed,
-                            prefill_unique_rank,
-                        )
+                self.conclude_failure(
+                    bootstrap_room=kv_chunk.room, failure_reason=registration_error
+                )
+                self._wake_pd_hidden_ack_waiters(kv_chunk.room)
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -264,6 +257,7 @@ def transfer_worker(
                         finally:
                             self._end_pd_hidden_transfer(kv_chunk.room)
                         if ret != 0:
+                            self._poison_unsettled_send(kv_chunk.room)
                             self._mark_session_failed_and_sync(
                                 kv_chunk=kv_chunk,
                                 req=req,
@@ -317,7 +311,11 @@ def transfer_worker(
                         pd_hidden_done_count += 1
 
                 if pd_hidden_failed:
+                    self._staging_outstanding[kv_chunk.room] -= 1
+                    if self._staging_outstanding[kv_chunk.room] <= 0:
+                        self._staging_outstanding.pop(kv_chunk.room, None)
                     self._source_drain.complete(kv_chunk)
+                    self._notify_transfer_waiters()
                     continue
                 if waiting_for_ack and not ack_ready:
                     # A parked chunk is only re-enqueued by ACK/abort/timeout.
@@ -439,15 +437,10 @@ def transfer_worker(
                                 f"dst_pages={dst_page_count}, slice={kv_chunk.index_slice}"
                             )
                             logger.error(failure_reason)
-                            self.record_failure(kv_chunk.room, failure_reason)
-                            self.update_status(kv_chunk.room, KVPoll.Failed)
-                            self.sync_status_to_decode_endpoint(
-                                req.endpoint,
-                                req.dst_port,
-                                req.room,
-                                KVPoll.Failed,
-                                prefill_unique_rank,
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room, failure_reason=failure_reason
                             )
+                            self._wake_pd_hidden_ack_waiters(kv_chunk.room)
                             break
 
                     skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
@@ -581,15 +574,10 @@ def transfer_worker(
                             ):
                                 break
                             if state_rc != 0:
-                                with self.session_lock:
-                                    self.session_failures[
-                                        req.mooncake_session_id
-                                    ] += 1
-                                    self.failed_sessions.add(
-                                        req.mooncake_session_id
-                                    )
-                                self.conclude_failure(
-                                    bootstrap_room=kv_chunk.room,
+                                self._mark_session_failed_and_sync(
+                                    kv_chunk=kv_chunk,
+                                    req=req,
+                                    prefill_unique_rank=prefill_unique_rank,
                                     failure_reason=(
                                         "Failed to send state components of "
                                         f"{kv_chunk.room} to "
@@ -715,11 +703,10 @@ def transfer_worker(
                     "Source drain is unknown for room %s; retaining resources",
                     kv_chunk.room,
                 )
-                self.record_failure(kv_chunk.room, str(e))
-                self.update_status(kv_chunk.room, KVPoll.Failed)
+                self.conclude_failure(bootstrap_room=kv_chunk.room, failure_reason=str(e))
+                self._wake_pd_hidden_ack_waiters(kv_chunk.room)
             # The failed chunk's request will be surfaced as failed by
-            # the normal transfer-failure path (update_status +
-            # sync_status_to_decode_endpoint above); do not let a
+            # the normal transfer-failure path; do not let a
             # single chunk kill the whole transfer thread, which
             # would silently stall every other in-flight KV transfer
             # on this prefill.
